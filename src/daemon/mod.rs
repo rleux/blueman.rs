@@ -1,0 +1,598 @@
+mod agent;
+mod dbus;
+pub(crate) mod model;
+mod network;
+mod plugins;
+mod serial;
+mod transfer;
+
+use gtk::{gio, glib, prelude::*};
+use model::*;
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    future::Future,
+    rc::Rc,
+};
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub const NAME: &str = "org.blueman.Applet";
+pub const PATH: &str = "/org/blueman/Applet";
+pub const PLUGINS: &[&str] = &[
+    "Menu",
+    "StatusIcon",
+    "PowerManager",
+    "KillSwitch",
+    "ShowConnected",
+    "AuthAgent",
+    "StandardItems",
+    "DBusService",
+    "SerialManager",
+    "DisconnectItems",
+    "AutoConnect",
+    "DiscvManager",
+    "NMPANSupport",
+    "StatusNotifierItem",
+    "RecentConns",
+    "Networking",
+    "ExitItem",
+    "GameControllerWakelock",
+    "NMDUNSupport",
+    "TransferService",
+    "ConnectionNotifier",
+];
+thread_local! { static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) }; }
+
+// GIO dispatches these callbacks on the main context where they were registered.
+pub fn with_app(f: impl FnOnce(Rc<App>)) {
+    let app = APP.with(|slot| slot.borrow().clone());
+    if let Some(app) = app {
+        f(app);
+    }
+}
+
+pub fn spawn(future: impl Future<Output = Result<()>> + 'static) {
+    glib::MainContext::default().spawn_local(async move {
+        if let Err(error) = future.await {
+            crate::logging::write(3, error);
+        }
+    });
+}
+
+pub async fn call(
+    bus: &gio::DBusConnection,
+    name: &str,
+    path: &str,
+    interface: &str,
+    method: &str,
+    parameters: glib::Variant,
+) -> Result<glib::Variant> {
+    Ok(bus
+        .call_future(
+            Some(name),
+            path,
+            interface,
+            method,
+            Some(&parameters),
+            None,
+            gio::DBusCallFlags::NONE,
+            30_000,
+        )
+        .await?)
+}
+
+pub fn object_path(path: &str) -> Result<glib::variant::ObjectPath> {
+    Ok(glib::variant::ObjectPath::try_from(path)?)
+}
+
+fn dismiss(dialog: &impl IsA<gtk::Widget>) {
+    // Only our owned dialogs reach here, after pending invocations have been removed.
+    unsafe {
+        dialog.destroy();
+    }
+}
+
+pub struct App {
+    session: gio::DBusConnection,
+    system: gio::DBusConnection,
+    application: gio::Application,
+    loop_: glib::MainLoop,
+    objects: RefCell<Objects>,
+    bluez_owner: RefCell<String>,
+    settings: BTreeMap<&'static str, Settings>,
+    enabled: RefCell<BTreeSet<String>>,
+    view: RefCell<View>,
+    pending_power: Cell<bool>,
+    rfkill: RefCell<BTreeMap<u32, (bool, bool)>>,
+    rfkill_monitor: RefCell<Option<gio::FileMonitor>>,
+    timers: RefCell<HashMap<&'static str, glib::SourceId>>,
+    agent: agent::Agent,
+    transfer: transfer::Transfers,
+    serial: serial::Serial,
+    nap_registered: RefCell<BTreeSet<String>>,
+    dns_monitor: RefCell<Option<gio::FileMonitor>>,
+    inhibition: Cell<u32>,
+    plugin_window: RefCell<Option<gtk::Window>>,
+    tray: RefCell<Option<crate::tray::Tray>>,
+}
+
+impl App {
+    fn config(&self, name: &str) -> &Settings {
+        &self.settings[name]
+    }
+    fn enabled(&self, name: &str) -> bool {
+        self.enabled.borrow().contains(name)
+    }
+
+    fn properties(&self, path: &str, interface: &str) -> Option<Properties> {
+        self.objects
+            .borrow()
+            .get(path)
+            .and_then(|interfaces| interfaces.get(interface))
+            .cloned()
+    }
+
+    fn devices(&self) -> Vec<(String, Properties)> {
+        self.interface_objects(DEVICE)
+    }
+    fn adapters(&self) -> Vec<(String, Properties)> {
+        self.interface_objects(ADAPTER)
+    }
+    fn interface_objects(&self, interface: &str) -> Vec<(String, Properties)> {
+        self.objects
+            .borrow()
+            .iter()
+            .filter_map(|(path, interfaces)| {
+                interfaces
+                    .get(interface)
+                    .map(|props| (path.clone(), props.clone()))
+            })
+            .collect()
+    }
+
+    fn find_device(&self, address_: &str) -> Option<(String, Properties)> {
+        self.find_device_on_adapter(address_, None)
+    }
+
+    fn find_device_on_adapter(
+        &self,
+        address_: &str,
+        adapter: Option<&str>,
+    ) -> Option<(String, Properties)> {
+        let address = address(address_)?;
+        self.devices().into_iter().find(|(_, props)| {
+            get::<String>(props, "Address").eq_ignore_ascii_case(&address)
+                && adapter.is_none_or(|address| {
+                    props
+                        .get("Adapter")
+                        .and_then(|value| value.get::<glib::variant::ObjectPath>())
+                        .and_then(|path| self.properties(path.as_str(), ADAPTER))
+                        .is_some_and(|props| {
+                            get::<String>(&props, "Address").eq_ignore_ascii_case(address)
+                        })
+                })
+        })
+    }
+
+    fn powered(&self) -> bool {
+        let adapters = self.adapters();
+        !adapters.is_empty()
+            && adapters
+                .iter()
+                .all(|(_, props)| get::<bool>(props, "Powered"))
+            && (!self.enabled("KillSwitch")
+                || self
+                    .rfkill
+                    .borrow()
+                    .values()
+                    .all(|(soft, hard)| !soft && !hard))
+    }
+
+    fn hard_blocked(&self) -> bool {
+        self.enabled("KillSwitch") && self.rfkill.borrow().values().any(|(_, hard)| *hard)
+    }
+
+    fn report(&self, error: impl std::fmt::Display) {
+        crate::logging::write(3, &error);
+        self.notify(
+            "Bluetooth operation failed",
+            &error.to_string(),
+            "dialog-error",
+        );
+    }
+
+    async fn set_property(
+        &self,
+        path: &str,
+        interface: &str,
+        key: &str,
+        value: glib::Variant,
+    ) -> Result<()> {
+        call(
+            &self.system,
+            "org.bluez",
+            path,
+            "org.freedesktop.DBus.Properties",
+            "Set",
+            (interface, key, value).to_variant(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn launch(&self, program: &str) {
+        match std::process::Command::new(program).spawn() {
+            Ok(child) => {
+                glib::source::child_watch_add_local(glib::Pid(child.id() as i32), |_, _| {});
+            }
+            Err(error) => self.report(error),
+        }
+    }
+
+    fn refresh(self: &Rc<Self>) {
+        let next = self.render();
+        let previous = self.view.replace(next.clone());
+        self.update_tray(&next, &previous);
+        for (changed, interface, signal, parameters) in [
+            (
+                next.icon != previous.icon,
+                "StatusIcon",
+                "IconNameChanged",
+                (&next.icon,).to_variant(),
+            ),
+            (
+                next.title != previous.title,
+                "StatusIcon",
+                "ToolTipTitleChanged",
+                (&next.title,).to_variant(),
+            ),
+            (
+                next.text != previous.text,
+                "StatusIcon",
+                "ToolTipTextChanged",
+                (&next.text,).to_variant(),
+            ),
+            (
+                next.visible != previous.visible,
+                "StatusIcon",
+                "VisibilityChanged",
+                (next.visible,).to_variant(),
+            ),
+            (
+                next.powered != previous.powered,
+                "PowerManager",
+                "BluetoothStatusChanged",
+                (next.powered,).to_variant(),
+            ),
+            (
+                next.menu != previous.menu,
+                "Menu",
+                "MenuChanged",
+                (next
+                    .menu
+                    .iter()
+                    .map(|row| row.wire(true))
+                    .collect::<Vec<_>>(),)
+                    .to_variant(),
+            ),
+        ] {
+            if changed {
+                self.emit(interface, signal, &parameters);
+            }
+        }
+    }
+
+    fn emit(&self, interface: &str, signal: &str, parameters: &glib::Variant) {
+        let mut interfaces = vec![NAME.to_string()];
+        if !interface.is_empty() {
+            interfaces.push(format!("{NAME}.{interface}"));
+        }
+        for interface in interfaces {
+            if let Err(error) =
+                self.session
+                    .emit_signal(None, PATH, &interface, signal, Some(parameters))
+            {
+                crate::logging::write(3, error);
+            }
+        }
+    }
+
+    fn load_snapshot(reply: &glib::Variant) -> Result<Objects> {
+        let values: HashMap<glib::variant::ObjectPath, Interfaces> = reply
+            .child_value(0)
+            .get()
+            .ok_or("invalid BlueZ object snapshot")?;
+        Ok(values
+            .into_iter()
+            .map(|(path, interfaces)| (path.to_string(), interfaces))
+            .collect())
+    }
+
+    fn watch_bluez(self: &Rc<Self>) {
+        self.system.signal_subscribe(
+            Some("org.bluez"),
+            Some("org.freedesktop.DBus.ObjectManager"),
+            None,
+            Some("/"),
+            None,
+            gio::DBusSignalFlags::NONE,
+            |_, sender, _, _, member, args| {
+                with_app(|app| {
+                    if *app.bluez_owner.borrow() != sender {
+                        return;
+                    }
+                    match member {
+                        "InterfacesAdded" => {
+                            if let Some((path, interfaces)) =
+                                args.get::<(glib::variant::ObjectPath, Interfaces)>()
+                            {
+                                app.objects
+                                    .borrow_mut()
+                                    .entry(path.to_string())
+                                    .or_default()
+                                    .extend(interfaces);
+                            }
+                        }
+                        "InterfacesRemoved" => {
+                            if let Some((path, interfaces)) =
+                                args.get::<(glib::variant::ObjectPath, Vec<String>)>()
+                            {
+                                if let Some(object) =
+                                    app.objects.borrow_mut().get_mut(path.as_str())
+                                {
+                                    for interface in interfaces {
+                                        object.remove(&interface);
+                                    }
+                                }
+                            }
+                        }
+                        _ => return,
+                    }
+                    app.refresh();
+                    app.update_autoconnect();
+                    app.update_wakelock();
+                    app.update_network();
+                });
+            },
+        );
+        self.system.signal_subscribe(
+            Some("org.bluez"),
+            Some("org.freedesktop.DBus.Properties"),
+            Some("PropertiesChanged"),
+            None,
+            None,
+            gio::DBusSignalFlags::NONE,
+            |_, sender, path, _, _, args| {
+                with_app(|app| {
+                    if *app.bluez_owner.borrow() != sender {
+                        return;
+                    }
+                    let Some((interface, changed, invalidated)) =
+                        args.get::<(String, Properties, Vec<String>)>()
+                    else {
+                        return;
+                    };
+                    let old = app.properties(path, &interface).unwrap_or_default();
+                    {
+                        let mut objects = app.objects.borrow_mut();
+                        let props = objects
+                            .entry(path.into())
+                            .or_default()
+                            .entry(interface.clone())
+                            .or_default();
+                        props.extend(changed.clone());
+                        for key in &invalidated {
+                            props.remove(key);
+                        }
+                    }
+                    app.device_changed(path, &interface, &old, &changed);
+                    app.refresh();
+                    if interface == ADAPTER && changed.contains_key("Powered") {
+                        app.update_autoconnect();
+                    }
+                    if !invalidated.is_empty() {
+                        let app = app.clone();
+                        let path = path.to_string();
+                        spawn(async move {
+                            let owner = app.bluez_owner.borrow().clone();
+                            let reply = call(
+                                &app.system,
+                                &owner,
+                                &path,
+                                "org.freedesktop.DBus.Properties",
+                                "GetAll",
+                                (&interface,).to_variant(),
+                            )
+                            .await?;
+                            if *app.bluez_owner.borrow() == owner {
+                                let props = reply
+                                    .child_value(0)
+                                    .get::<Properties>()
+                                    .ok_or("invalid BlueZ properties")?;
+                                app.objects
+                                    .borrow_mut()
+                                    .entry(path)
+                                    .or_default()
+                                    .insert(interface, props);
+                                app.refresh();
+                            }
+                            Ok(())
+                        });
+                    }
+                });
+            },
+        );
+        gio::bus_watch_name_on_connection(
+            &self.system,
+            "org.bluez",
+            gio::BusNameWatcherFlags::NONE,
+            |_, _, owner| {
+                let owner = owner.to_string();
+                with_app(|app| {
+                    *app.bluez_owner.borrow_mut() = owner.clone();
+                    spawn(async move {
+                        let snapshot = call(
+                            &app.system,
+                            &owner,
+                            "/",
+                            "org.freedesktop.DBus.ObjectManager",
+                            "GetManagedObjects",
+                            ().to_variant(),
+                        )
+                        .await?;
+                        if *app.bluez_owner.borrow() != owner {
+                            return Ok(());
+                        }
+                        *app.objects.borrow_mut() = Self::load_snapshot(&snapshot)?;
+                        app.refresh();
+                        app.update_autoconnect();
+                        app.update_wakelock();
+                        app.update_network();
+                        if app.enabled("AuthAgent") {
+                            app.register_agent().await?;
+                        }
+                        Ok(())
+                    });
+                });
+            },
+            |_, _| {
+                with_app(|app| {
+                    app.bluez_owner.borrow_mut().clear();
+                    app.objects.borrow_mut().clear();
+                    app.nap_registered.borrow_mut().clear();
+                    app.bluez_agent_lost();
+                    app.refresh();
+                    app.update_autoconnect();
+                    app.update_wakelock();
+                });
+            },
+        );
+    }
+}
+
+pub fn run() -> Result<()> {
+    let mut inspect = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--inspect" => inspect = true,
+            "--syslog" => crate::logging::SYSLOG.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--loglevel" => {
+                let level = match args
+                    .next()
+                    .ok_or("--loglevel requires a value")?
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "critical" => 2,
+                    "error" => 3,
+                    "debug" => 7,
+                    "info" => 6,
+                    _ => 4,
+                };
+                crate::logging::LEVEL.store(level, std::sync::atomic::Ordering::Relaxed);
+            }
+            "-h" | "--help" => {
+                println!("blueman-rs [--inspect] [--loglevel LEVEL] [--syslog]");
+                return Ok(());
+            }
+            _ => return Err(format!("unknown argument: {arg}").into()),
+        }
+    }
+    let session = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)?;
+    let system = gio::bus_get_sync(gio::BusType::System, None::<&gio::Cancellable>)?;
+    let application = gio::Application::new(Some(NAME), gio::ApplicationFlags::FLAGS_NONE);
+    if !inspect {
+        application.register(None::<&gio::Cancellable>)?;
+        if application.is_remote() {
+            return Err(
+                "blueman-applet is already running; stop it before starting this replacement"
+                    .into(),
+            );
+        }
+        gtk::init()?;
+    }
+    let settings = [
+        ("general", "org.blueman.general"),
+        ("autoconnect", "org.blueman.plugins.autoconnect"),
+        ("recent", "org.blueman.plugins.recentconns"),
+        ("serial", "org.blueman.plugins.serialmanager"),
+        ("discovery", "org.blueman.plugins.discvmanager"),
+        ("standard", "org.blueman.plugins.standarditems"),
+        ("network", "org.blueman.network"),
+        ("transfer", "org.blueman.transfer"),
+    ]
+    .into_iter()
+    .map(|(key, schema)| (key, Settings::new(schema)))
+    .collect();
+    let app = Rc::new(App {
+        session,
+        system,
+        application,
+        loop_: glib::MainLoop::new(None, false),
+        objects: RefCell::new(Objects::new()),
+        bluez_owner: RefCell::new(String::new()),
+        settings,
+        enabled: RefCell::new(BTreeSet::new()),
+        view: RefCell::new(View::default()),
+        pending_power: Cell::new(false),
+        rfkill: RefCell::new(BTreeMap::new()),
+        rfkill_monitor: RefCell::new(None),
+        timers: RefCell::new(HashMap::new()),
+        agent: agent::Agent::default(),
+        transfer: transfer::Transfers::default(),
+        serial: serial::Serial::default(),
+        nap_registered: RefCell::new(BTreeSet::new()),
+        dns_monitor: RefCell::new(None),
+        inhibition: Cell::new(0),
+        plugin_window: RefCell::new(None),
+        tray: RefCell::new(None),
+    });
+    app.read_enabled();
+    if inspect {
+        let snapshot = app.system.call_sync(
+            Some("org.bluez"),
+            "/",
+            "org.freedesktop.DBus.ObjectManager",
+            "GetManagedObjects",
+            None,
+            None,
+            gio::DBusCallFlags::NONE,
+            5000,
+            None::<&gio::Cancellable>,
+        )?;
+        *app.objects.borrow_mut() = App::load_snapshot(&snapshot)?;
+        println!(
+            "Enabled plugins: {:?}\nAdapters: {}\nDevices: {}\nPowered: {}\nMenu: {:#?}",
+            app.enabled.borrow(),
+            app.adapters().len(),
+            app.devices().len(),
+            app.powered(),
+            app.render().menu
+        );
+        return Ok(());
+    }
+    APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
+    let quit = gio::SimpleAction::new("Quit", None);
+    quit.connect_activate(|_, _| with_app(|app| app.loop_.quit()));
+    app.application.add_action(&quit);
+    let _hold = app.application.hold();
+    app.register_dbus()?;
+    app.export_agent()?;
+    app.watch_tray();
+    app.watch_bluez();
+    app.watch_rfkill();
+    app.watch_transfers()?;
+    app.watch_settings();
+    app.watch_dns();
+    app.refresh();
+    for signal in [2, 15] {
+        glib::source::unix_signal_add_local(signal, || {
+            with_app(|app| app.loop_.quit());
+            glib::ControlFlow::Break
+        });
+    }
+    app.loop_.run();
+    app.shutdown();
+    Ok(())
+}

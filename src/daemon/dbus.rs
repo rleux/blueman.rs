@@ -1,0 +1,465 @@
+use super::*;
+
+const STATUS_API: &str = r#"
+<method name="GetIconName"><arg type="s" direction="out"/></method>
+<method name="GetToolTipTitle"><arg type="s" direction="out"/></method>
+<method name="GetToolTipText"><arg type="s" direction="out"/></method>
+<method name="GetVisibility"><arg type="b" direction="out"/></method>
+<method name="GetStatusIconImplementations"><arg type="as" direction="out"/></method>
+<method name="Activate"/>
+<signal name="IconNameChanged"><arg type="s"/></signal>
+<signal name="ToolTipTitleChanged"><arg type="s"/></signal>
+<signal name="ToolTipTextChanged"><arg type="s"/></signal>
+<signal name="VisibilityChanged"><arg type="b"/></signal>"#;
+const MENU_API: &str = r#"
+<method name="GetMenu"><arg type="aa{sv}" direction="out"/></method>
+<method name="ActivateMenuItem"><arg type="ai" direction="in"/></method>
+<signal name="MenuChanged"><arg type="aa{sv}"/></signal>"#;
+const POWER_API: &str = r#"
+<method name="GetBluetoothStatus"><arg type="b" direction="out"/></method>
+<method name="SetBluetoothStatus"><arg type="b" direction="in"/></method>
+<signal name="BluetoothStatusChanged"><arg type="b"/></signal>"#;
+const PLUGIN_API: &str = r#"
+<method name="QueryPlugins"><arg type="as" direction="out"/></method>
+<method name="QueryAvailablePlugins"><arg type="as" direction="out"/></method>
+<method name="SetPluginConfig"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
+<method name="ConnectService"><arg type="o" direction="in"/><arg type="s" direction="in"/></method>
+<method name="DisconnectService"><arg type="o" direction="in"/><arg type="s" direction="in"/><arg type="d" direction="in"/></method>
+<method name="OpenPluginDialog"/>
+<signal name="PluginsChanged"/>"#;
+
+impl App {
+    pub fn register_dbus(&self) -> Result<()> {
+        let xml = format!(
+            r#"<node>
+            <interface name="{NAME}">{STATUS_API}{MENU_API}{POWER_API}{PLUGIN_API}</interface>
+            <interface name="{NAME}.StatusIcon">{STATUS_API}</interface>
+            <interface name="{NAME}.Menu">{MENU_API}</interface>
+            <interface name="{NAME}.PowerManager">{POWER_API}</interface>
+            </node>"#
+        );
+        let node = gio::DBusNodeInfo::for_xml(&xml)?;
+        for interface in node.interfaces() {
+            self.session.register_object(
+                PATH,
+                interface,
+                |_, _, _, _, method, args, invocation| {
+                    let method = method.to_string();
+                    with_app(|app| {
+                        glib::MainContext::default().spawn_local(async move {
+                            match app.handle_method(&method, args).await {
+                                Ok(reply) => invocation.return_value(Some(&reply)),
+                                Err(error) => invocation.return_dbus_error(
+                                    "org.blueman.Error.Failed",
+                                    &error.to_string(),
+                                ),
+                            }
+                        });
+                    });
+                },
+                |_, _, _, _, _| ().to_variant(),
+                |_, _, _, _, _, _| false,
+            )?;
+        }
+        Ok(())
+    }
+
+    async fn handle_method(
+        self: &Rc<Self>,
+        method: &str,
+        args: glib::Variant,
+    ) -> Result<glib::Variant> {
+        match method {
+            "GetIconName" => return Ok((&self.view.borrow().icon,).to_variant()),
+            "GetToolTipTitle" => return Ok((&self.view.borrow().title,).to_variant()),
+            "GetToolTipText" => return Ok((&self.view.borrow().text,).to_variant()),
+            "GetVisibility" => return Ok((self.view.borrow().visible,).to_variant()),
+            "GetBluetoothStatus" => return Ok((self.powered(),).to_variant()),
+            "GetStatusIconImplementations" => {
+                let mut implementations = vec![];
+                if self.enabled("StatusNotifierItem") {
+                    implementations.push("StatusNotifierItem");
+                }
+                implementations.push("GtkStatusIcon");
+                return Ok((implementations,).to_variant());
+            }
+            "GetMenu" => {
+                return Ok((self
+                    .view
+                    .borrow()
+                    .menu
+                    .iter()
+                    .map(|row| row.wire(true))
+                    .collect::<Vec<_>>(),)
+                    .to_variant())
+            }
+            "QueryPlugins" => {
+                return Ok((self.enabled.borrow().iter().cloned().collect::<Vec<_>>(),).to_variant())
+            }
+            "QueryAvailablePlugins" => return Ok((PLUGINS,).to_variant()),
+            "SetBluetoothStatus" => {
+                let (powered,) = args.get::<(bool,)>().ok_or("invalid power state")?;
+                self.set_power(powered).await?;
+            }
+            "Activate" => self.activate(Action::Manager).await?,
+            "OpenPluginDialog" => self.show_plugins(),
+            "SetPluginConfig" => {
+                let (name, enabled) = args
+                    .get::<(String, bool)>()
+                    .ok_or("invalid plugin configuration")?;
+                self.configure_plugin(&name, enabled).await?;
+            }
+            "ActivateMenuItem" => {
+                let (indexes,) = args.get::<(Vec<i32>,)>().ok_or("invalid menu indexes")?;
+                let action = {
+                    let view = self.view.borrow();
+                    let id = *indexes.first().ok_or("empty menu path")?;
+                    let row = view
+                        .menu
+                        .iter()
+                        .find(|row| row.id == id)
+                        .ok_or("unknown menu item")?;
+                    if !row.sensitive {
+                        return Err("menu item is disabled".into());
+                    }
+                    let row = match indexes.as_slice() {
+                        [_] if row.children.is_empty() => row,
+                        [_, child] => usize::try_from(*child)
+                            .ok()
+                            .and_then(|child| row.children.get(child))
+                            .ok_or("invalid submenu index")?,
+                        _ => return Err("invalid menu path".into()),
+                    };
+                    if !row.sensitive {
+                        return Err("menu item is disabled".into());
+                    }
+                    row.action.clone()
+                };
+                self.activate(action).await?;
+            }
+            "ConnectService" => {
+                let (path, uuid) = args
+                    .get::<(glib::variant::ObjectPath, String)>()
+                    .ok_or("invalid connection request")?;
+                self.connect_service(path.as_str(), &uuid).await?;
+            }
+            "DisconnectService" => {
+                let (path, uuid, port) = args
+                    .get::<(glib::variant::ObjectPath, String, f64)>()
+                    .ok_or("invalid disconnection request")?;
+                if !port.is_finite()
+                    || port.fract() != 0.0
+                    || !(0.0..=i16::MAX as f64).contains(&port)
+                {
+                    return Err("invalid RFCOMM port".into());
+                }
+                self.disconnect_service(path.as_str(), &uuid, port as i16)
+                    .await?;
+            }
+            _ => return Err("unknown applet method".into()),
+        }
+        Ok(().to_variant())
+    }
+
+    pub fn render(&self) -> View {
+        let powered = self.powered();
+        let connected: Vec<_> = self
+            .devices()
+            .into_iter()
+            .filter(|(_, props)| get::<bool>(props, "Connected"))
+            .collect();
+        let active = self.enabled("ShowConnected") && !connected.is_empty();
+        let mut icon = if active {
+            "blueman-active"
+        } else if self.enabled("PowerManager") && !powered {
+            "blueman-disabled"
+        } else {
+            "blueman-tray"
+        }
+        .to_string();
+        if self.config("general").value("symbolic-status-icons", false) {
+            icon.push_str("-symbolic");
+        }
+        let title = if active {
+            "Bluetooth Active"
+        } else if powered {
+            "Bluetooth Enabled"
+        } else {
+            "Bluetooth Disabled"
+        }
+        .into();
+        let text = if active {
+            connected
+                .iter()
+                .map(|(path, props)| {
+                    let mut name =
+                        glib::markup_escape_text(&get::<String>(props, "Alias")).to_string();
+                    if let Some(battery) = self.properties(path, BATTERY) {
+                        name.push_str(&format!(" 🔋{}%", get::<u8>(&battery, "Percentage")));
+                    }
+                    name
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            String::new()
+        };
+        let visible = self.enabled("StatusIcon")
+            && (!self.adapters().is_empty()
+                || (self.enabled("KillSwitch")
+                    && !self.hard_blocked()
+                    && self.rfkill.borrow().values().any(|(soft, _)| *soft)));
+        let mut menu = vec![];
+        if self.enabled("PowerManager") {
+            let mut row = Row::new(
+                256,
+                if powered {
+                    "<b>Turn Bluetooth _Off</b>"
+                } else {
+                    "<b>Turn Bluetooth _On</b>"
+                },
+                if powered {
+                    "bluetooth-disabled-symbolic"
+                } else {
+                    "bluetooth-symbolic"
+                },
+                Action::Power,
+            );
+            row.markup = true;
+            row.sensitive = !self.hard_blocked() && !self.pending_power.get();
+            menu.push(row);
+        }
+        if self.enabled("DiscvManager") {
+            if let Some((_, adapter)) = self.default_adapter() {
+                if get::<bool>(&adapter, "Powered")
+                    && (!get::<bool>(&adapter, "Discoverable")
+                        || get::<u32>(&adapter, "DiscoverableTimeout") > 0)
+                {
+                    let discoverable = get::<bool>(&adapter, "Discoverable");
+                    let mut row = Row::new(
+                        20 << 8,
+                        if discoverable {
+                            "Discoverable…"
+                        } else {
+                            "_Make Discoverable"
+                        },
+                        "edit-find-symbolic",
+                        Action::Discoverable,
+                    );
+                    row.sensitive = !discoverable;
+                    menu.push(row);
+                }
+            }
+        }
+        if self.enabled("StandardItems") {
+            menu.push(Row::separator(21 << 8));
+        }
+        if self.enabled("DisconnectItems") {
+            for (index, (path, props)) in connected.iter().take(256).enumerate() {
+                menu.push(Row::new(
+                    (25 << 8) + index as i32,
+                    &format!("Disconnect {}", get::<String>(props, "Alias")),
+                    "bluetooth-disconnected-symbolic",
+                    Action::Disconnect(path.clone()),
+                ));
+            }
+        }
+        if self.enabled("StandardItems") {
+            menu.push(Row::separator(31 << 8));
+            let mut send = Row::new(
+                40 << 8,
+                "Send _Files to Device…",
+                "blueman-send-symbolic",
+                Action::Launch("blueman-sendto".into()),
+            );
+            send.sensitive = powered;
+            menu.push(send);
+            menu.push(Row::separator(51 << 8));
+        }
+        if self.enabled("RecentConns") {
+            let mut recent = self
+                .config("recent")
+                .value("recent-connections", Vec::<HashMap<String, String>>::new());
+            recent.sort_by(|a, b| {
+                b.get("time")
+                    .and_then(|time| time.parse::<f64>().ok())
+                    .unwrap_or_default()
+                    .total_cmp(
+                        &a.get("time")
+                            .and_then(|time| time.parse::<f64>().ok())
+                            .unwrap_or_default(),
+                    )
+            });
+            let mut row = Row::new(
+                52 << 8,
+                "Recent _Connections…",
+                "document-open-recent-symbolic",
+                Action::None,
+            );
+            for item in recent
+                .into_iter()
+                .take(self.config("recent").value("max-items", 6_i32).clamp(1, 20) as usize)
+            {
+                let device = item.get("address").and_then(|address| {
+                    item.get("adapter")
+                        .and_then(|adapter| self.find_device_on_adapter(address, Some(adapter)))
+                });
+                let uuid = item.get("uuid").cloned().unwrap_or_default();
+                let alias = item.get("alias").cloned().unwrap_or_default();
+                let name = item
+                    .get("name")
+                    .cloned()
+                    .unwrap_or_else(|| "Audio and input profiles".into());
+                let mut child = Row::new(
+                    0,
+                    &format!("{name} on {alias}"),
+                    item.get("icon").map(String::as_str).unwrap_or("blueman"),
+                    device
+                        .as_ref()
+                        .map(|(path, _)| Action::Connect(path.clone(), uuid))
+                        .unwrap_or(Action::None),
+                );
+                child.sensitive = powered && device.is_some();
+                row.children.push(child);
+            }
+            row.sensitive = powered && !row.children.is_empty();
+            menu.push(row);
+            menu.push(Row::separator(53 << 8));
+        }
+        if self.enabled("StandardItems") {
+            for (priority, label, icon, action) in [
+                (60, "_Devices…", "bluetooth-symbolic", Action::Manager),
+                (
+                    70,
+                    "Adap_ters…",
+                    "bluetooth-symbolic",
+                    Action::Launch("blueman-adapters".into()),
+                ),
+                (
+                    80,
+                    "_Local Services…",
+                    "document-properties-symbolic",
+                    Action::Launch("blueman-services".into()),
+                ),
+                (
+                    85,
+                    "_Plugins",
+                    "application-x-addon-symbolic",
+                    Action::Plugins,
+                ),
+                (90, "_About", "help-about-symbolic", Action::About),
+            ] {
+                let mut row = Row::new(priority << 8, label, icon, action);
+                if priority == 60 || priority == 70 {
+                    row.sensitive = powered;
+                }
+                menu.push(row);
+            }
+        }
+        if self.enabled("ExitItem") {
+            menu.push(Row::new(
+                100 << 8,
+                "_Exit",
+                "application-exit-symbolic",
+                Action::Quit,
+            ));
+        }
+        menu.sort_by_key(|row| row.id);
+        View {
+            icon,
+            title,
+            text,
+            visible,
+            powered,
+            menu,
+        }
+    }
+
+    fn default_adapter(&self) -> Option<(String, Properties)> {
+        let adapters = self.adapters();
+        let last = self.config("general").value("last-adapter", String::new());
+        adapters
+            .iter()
+            .find(|(path, props)| *path == last || get::<String>(props, "Address") == last)
+            .cloned()
+            .or_else(|| adapters.into_iter().next())
+    }
+
+    pub(crate) async fn activate(self: &Rc<Self>, action: Action) -> Result<()> {
+        match action {
+            Action::None => return Err("menu item has no action".into()),
+            Action::Power => self.set_power(!self.powered()).await?,
+            Action::Discoverable => {
+                let (path, _) = self.default_adapter().ok_or("no Bluetooth adapter")?;
+                let time = self
+                    .config("discovery")
+                    .value("time", 60_i32)
+                    .clamp(60, 600) as u32;
+                self.set_property(&path, ADAPTER, "DiscoverableTimeout", time.to_variant())
+                    .await?;
+                self.set_property(&path, ADAPTER, "Discoverable", true.to_variant())
+                    .await?;
+            }
+            Action::Disconnect(path) => self.disconnect_service(&path, ALL_PROFILES, 0).await?,
+            Action::Connect(path, uuid) => self.connect_service(&path, &uuid).await?,
+            Action::Launch(program) => self.launch(&program),
+            Action::Manager => {
+                let toggle = self
+                    .config("standard")
+                    .value("toggle-manager-onclick", false);
+                let (interface, method, parameters) = if toggle {
+                    let reply = call(
+                        &self.session,
+                        "org.freedesktop.DBus",
+                        "/org/freedesktop/DBus",
+                        "org.freedesktop.DBus",
+                        "NameHasOwner",
+                        ("org.blueman.Manager",).to_variant(),
+                    )
+                    .await?;
+                    if reply.child_value(0).get::<bool>() == Some(true) {
+                        (
+                            "org.freedesktop.Application",
+                            "ActivateAction",
+                            ("Quit", Vec::<glib::Variant>::new(), Properties::new()).to_variant(),
+                        )
+                    } else {
+                        (
+                            "org.freedesktop.Application",
+                            "Activate",
+                            (Properties::new(),).to_variant(),
+                        )
+                    }
+                } else {
+                    (
+                        "org.freedesktop.Application",
+                        "Activate",
+                        (Properties::new(),).to_variant(),
+                    )
+                };
+                call(
+                    &self.session,
+                    "org.blueman.Manager",
+                    "/org/blueman/Manager",
+                    interface,
+                    method,
+                    parameters,
+                )
+                .await?;
+            }
+            Action::Plugins => self.show_plugins(),
+            Action::About => {
+                let dialog = gtk::AboutDialog::builder()
+                    .program_name("Blueman applet (Rust)")
+                    .version(env!("CARGO_PKG_VERSION"))
+                    .license_type(gtk::License::Gpl30)
+                    .website("https://github.com/blueman-project/blueman")
+                    .build();
+                dialog.connect_response(|dialog, _| dismiss(dialog));
+                dialog.show();
+            }
+            Action::Quit => self.loop_.quit(),
+        }
+        Ok(())
+    }
+}
