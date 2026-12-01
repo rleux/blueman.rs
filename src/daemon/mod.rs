@@ -12,6 +12,7 @@ mod logitech;
 pub(crate) mod model;
 mod network;
 mod plugins;
+mod proximity_lock;
 mod serial;
 mod transfer;
 
@@ -124,6 +125,7 @@ pub struct App {
     rfkill_monitor: RefCell<Option<gio::FileMonitor>>,
     timers: RefCell<HashMap<&'static str, glib::SourceId>>,
     connections: connection::Connections,
+    proximity_lock: proximity_lock::ProximityLock,
     autoconnect_adverts: autoconnect_advert::Advertisements,
     ble_pairing: RefCell<Option<Rc<ble_pairing::Pairing>>>,
     ble_pairing_alias: RefCell<Option<Rc<ble_pairing::Alias>>>,
@@ -388,10 +390,12 @@ impl App {
                                         .set(app.sharing.revision.get().wrapping_add(1));
                                 }
                                 if interfaces.iter().any(|interface| interface == ADAPTER) {
+                                    app.proximity_lock.radio_changed();
                                     app.connections.forget_adapter(path.as_str());
                                 }
                                 if interfaces.iter().any(|interface| interface == DEVICE) {
                                     app.connections.forget(path.as_str());
+                                    app.forget_proximity_device(path.as_str());
                                 }
                                 if let Some(object) =
                                     app.objects.borrow_mut().get_mut(path.as_str())
@@ -455,6 +459,7 @@ impl App {
                         && (changed.contains_key("Powered")
                             || invalidated.iter().any(|key| key == "Powered"))
                     {
+                        app.proximity_lock.radio_changed();
                         app.connections.forget_adapter(path);
                         app.update_network();
                     }
@@ -610,6 +615,7 @@ impl App {
             |_, _| {
                 with_app(|app| {
                     app.connections.clear();
+                    app.proximity_lock.radio_changed();
                     app.bluez_owner.borrow_mut().clear();
                     app.cache_ordering.borrow_mut().reset();
                     app.objects.borrow_mut().clear();
@@ -698,6 +704,7 @@ pub fn run() -> Result<()> {
         rfkill_monitor: RefCell::new(None),
         timers: RefCell::new(HashMap::new()),
         connections: connection::Connections::default(),
+        proximity_lock: proximity_lock::ProximityLock::load(),
         autoconnect_adverts: autoconnect_advert::Advertisements::default(),
         ble_pairing: RefCell::new(None),
         ble_pairing_alias: RefCell::new(None),
@@ -746,6 +753,7 @@ pub fn run() -> Result<()> {
     app.watch_tray();
     app.watch_bluez();
     app.watch_autoconnect_resume();
+    app.watch_proximity_lock();
     app.watch_ancs();
     app.watch_rfkill();
     app.watch_transfers()?;

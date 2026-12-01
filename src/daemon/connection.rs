@@ -324,7 +324,18 @@ impl Connections {
         if uuid != ALL_PROFILES && short_uuid(&uuid).is_none() {
             return Err("unsupported service UUID".into());
         }
-        self.run(app, path, Operation::Disconnect(uuid, port)).await
+        let marked = app
+            .properties(path, DEVICE)
+            .is_some_and(|props| app.mark_proximity_disconnect(path, &props));
+        let result = self.run(app, path, Operation::Disconnect(uuid, port)).await;
+        if marked {
+            if result.is_ok() {
+                app.finish_proximity_disconnect(path);
+            } else {
+                app.forget_proximity_disconnect(path);
+            }
+        }
+        result
     }
 
     pub fn autoconnect_enabled(&self, app: &App, props: &Properties) -> bool {

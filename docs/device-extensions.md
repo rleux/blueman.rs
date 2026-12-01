@@ -176,6 +176,51 @@ profiles. They cover handshake ordering, absent optional ACKs, state decoding,
 model selection, command confirmation/timeouts, malformed packets and read
 cancellation. No real Bluetooth connection or hardware validation was performed.
 
+## iPhone Bluetooth extensions
+
+BlueZ reported these seven Apple-specific service UUIDs on a paired iPhone.
+The services exposed can vary with the phone and connection state.
+
+| Service | Transport | UUID | Blueman.rs support |
+| --- | --- | --- | --- |
+| Apple Notification Center Service (ANCS) | BLE | `7905f431-b5ce-4e99-a40f-4b1e122d00d0` | [Notification mirroring and actions](#apple-notification-center-service) |
+| Apple Media Service (AMS) | BLE | `89d3502b-0f36-433a-8ef4-c502ad55f8dc` | [Playback controls and metadata via MPRIS](#apple-media-service-wip) |
+| Apple Nearby | BLE | `9fa480e0-4967-4542-9390-d343dc5d04ae` | Not implemented |
+| Apple Continuity | BLE | `d0611e78-bbb4-4591-a5f8-487910ae4366` | Not implemented |
+| AAP Client | Classic | `1ff31936-572e-4b36-a2bf-b2409b1aa6f4` | Not implemented. The [AirPods plugin](#airpods-wip-hardware-untested) talks to the complementary service on AirPods. |
+| Wireless iAP v2 | Classic | `02030302-1d19-415f-86f2-22a2106a0a77` | Not implemented |
+| Wireless iAP | Classic | `00000000-deca-fade-deca-deafdecacafe` | Not implemented |
+
+The phone also exposes standard Bluetooth profiles for audio, media control,
+hands-free calls, networking, phonebook access, and message access.
+[AirDrop](networking.md#airdrop-implementation) uses BLE advertisements to
+trigger discovery and AWDL for transfers, so it has no entry in this service list.
+
+The undocumented service names come from
+[iPhone Classic SDP records](https://github.com/bluez/bluez/issues/963)
+and [Apple device BLE service observations](https://darkmentor.com/Blue2thprint_slides_Kovah_Cut.pdf).
+
+### Lock session on disconnect
+
+Enable **Auto-connect** for a bonded, trusted iPhone, then enable
+**Lock session on disconnect** in its device submenu. The checkbox is off by
+default and saved per phone. The feature uses XFCE Screensaver with logind
+in the applet's active local session.
+
+A connection drop lasting two seconds can request a lock once both BLE
+and Classic Bluetooth are down and no other enabled phone remains connected. The same phone can unlock a screen
+that the applet locked. Manual screensaver locks, suspend locks, and
+locks already active when the applet starts still require normal unlock.
+The applet cancels pending actions on suspend, resume, and Bluetooth
+adapter power changes, and ignores disconnects it initiated.
+
+When BlueZ reports disconnect reasons, the final link must have timed out.
+Local, remote, authentication, suspend, unknown, and missing reasons are
+ignored. On older BlueZ versions without the reason signal, an unexplained
+drop can still lock the session, including a disconnect from the phone or
+another app. A timeout indicates link loss, which can also result from
+interference.
+
 ## Apple Media Service (WIP)
 
 Connection recovery is experimental. BLE activation requires a reachable phone;

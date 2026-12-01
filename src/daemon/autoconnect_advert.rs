@@ -125,10 +125,14 @@ impl App {
             None,
             gio::DBusSignalFlags::NONE,
             |_, _, _, _, _, args| {
-                if args.get::<(bool,)>() != Some((false,)) {
+                let Some((sleeping,)) = args.get::<(bool,)>() else {
                     return;
-                }
+                };
                 with_app(|app| {
+                    app.proximity_lock.sleep_changed(sleeping);
+                    if sleeping {
+                        return;
+                    }
                     // BlueZ can retain the registration while the controller loses its advert.
                     let adverts =
                         std::mem::take(&mut *app.autoconnect_adverts.current.borrow_mut());

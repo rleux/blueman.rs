@@ -120,6 +120,7 @@ pub enum Action {
     AirDrop(bool),
     Disconnect(String),
     AutoConnect(String, bool),
+    ProximityLock(String, bool),
     Launch(String),
     SendFiles(String),
     Ams(String, Option<u8>),

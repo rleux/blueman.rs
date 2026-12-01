@@ -37,7 +37,9 @@ ADVERTISEMENT = "org.bluez.LEAdvertisement1"
 air_adverts = {}
 air_attempts = []
 air_control = {"hold": False, "held": [], "fail": False}
-AUTOCONNECT_PHONE = "--autoconnect-phone" in sys.argv
+PROXIMITY_REASONS = "--proximity-lock-reasons" in sys.argv
+PROXIMITY_LOCK = "--proximity-lock" in sys.argv or PROXIMITY_REASONS
+AUTOCONNECT_PHONE = "--autoconnect-phone" in sys.argv or PROXIMITY_LOCK
 AUTOCONNECT_RETRY = "--autoconnect-retry" in sys.argv
 AUTOCONNECT = "--autoconnect" in sys.argv or AUTOCONNECT_RETRY or AUTOCONNECT_PHONE
 CONNECTIONS = "--connections" in sys.argv
@@ -95,6 +97,8 @@ obex_registered = threading.Event()
 failures = []
 root = tempfile.TemporaryDirectory(prefix="blueman-rs-test-")
 root_path = pathlib.Path(root.name)
+if PROXIMITY_LOCK:
+    os.environ["XDG_CONFIG_HOME"] = str(root_path / "config")
 if SEND_FILES_MENU:
     sender_bin = root_path / "bin"
     sender_bin.mkdir()
@@ -307,9 +311,41 @@ if BLE_PAIRING:
     objects[HEADPHONE]['org.bluez.Device1']['UUIDs']=v('as',['7905f431-b5ce-4e99-a40f-4b1e122d00d0'])
     ancs['fail']=False
 
+LOGIN = 'org.freedesktop.login1'
+LOGIN_PATH = '/org/freedesktop/login1'
+LOGIN_SESSION = LOGIN_PATH + '/session/test'
+SAVER = 'org.xfce.ScreenSaver'
+SAVER_PATH = '/org/xfce/ScreenSaver'
+PHONE_BEARERS = ['org.bluez.Bearer.LE1', 'org.bluez.Bearer.BREDR1']
+desktop = {'active': False, 'calls': []}
+if PROXIMITY_LOCK:
+    objects[RECENT]['org.bluez.Device1']['Bonded'] = v('b', True)
+    if PROXIMITY_REASONS:
+        for bearer in PHONE_BEARERS:
+            objects[RECENT][bearer] = {'Connected': v('b', False)}
+    objects[LOGIN_PATH] = {LOGIN + '.Manager': {'PreparingForSleep': v('b', False)}}
+    objects[LOGIN_SESSION] = {LOGIN + '.Session': {
+        'LockedHint': v('b', False), 'Active': v('b', True), 'Remote': v('b', False)}}
+
+def saver_active(active):
+    desktop['active'] = active
+    bus.emit_signal(None, SAVER_PATH, SAVER, 'ActiveChanged', v('(b)', (active,)))
+
 def method(connection, sender, path, interface, member, parameters, invocation):
     args = parameters.unpack()
     calls.append((member, args))
+    if PROXIMITY_LOCK and path in (LOGIN_PATH, LOGIN_SESSION, SAVER_PATH):
+        if member == 'GetSessionByPID':
+            invocation.return_value(v('(o)', (LOGIN_SESSION,)))
+        elif member == 'GetActive':
+            invocation.return_value(v('(b)', (desktop['active'],)))
+        else:
+            assert member in ('Lock', 'Unlock'), member
+            desktop['calls'].append(member)
+            saver_active(member == 'Lock')
+            invocation.return_value(v('()', ()))
+        return
+
     if member == "RegisterStatusNotifierItem":
         tray_registrations.append((sender, args[0]))
     if (AUTOCONNECT_PHONE or BLE_PAIRING) and interface == ADVERTISING:
@@ -856,6 +892,10 @@ for name in ["org.bluez", "org.bluez.obex", "org.freedesktop.Notifications", NM,
     assert call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "(su)", (name, 0))[0] == 1
 if AUTOCONNECT_PHONE:
     assert call('org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','RequestName','(su)',('org.freedesktop.login1',0))[0]==1
+if PROXIMITY_LOCK:
+    assert call('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+                'RequestName', '(su)', (SAVER, 0))[0] == 1
+    register(SAVER_PATH, SAVER, m('GetActive', outputs=['b']))
 if AIRDROP:
     assert call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "(su)", ("org.freedesktop.FileManager1", 0))[0] == 1
     register("/org/freedesktop/FileManager1", "org.freedesktop.FileManager1", m("ShowItems", ["as", "s"]))
@@ -878,10 +918,16 @@ register('/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager', m('Sto
 for path, interfaces in objects.items():
     for interface, props in interfaces.items():
         body = "".join(f'<property name="{name}" type="{value.get_type_string()}" access="readwrite"/>' for name, value in props.items())
+        if PROXIMITY_LOCK and path == LOGIN_PATH:
+            body += m('GetSessionByPID', ['u'], ['o'])
+        if PROXIMITY_LOCK and path == LOGIN_SESSION:
+            body += m('Lock') + m('Unlock')
         if (AMS or ANCS) and interface == "org.bluez.Adapter1":
             body += m("SetDiscoveryFilter", ["a{sv}"]) + m("StartDiscovery") + m("StopDiscovery")
         if interface == "org.bluez.Device1":
             body += m("Connect") + m("Disconnect") + m("ConnectProfile", ["s"]) + m("DisconnectProfile", ["s"]) + m("Pair") + m("CancelPairing")
+        if PROXIMITY_REASONS and path == RECENT and interface in ('org.bluez.Device1', *PHONE_BEARERS):
+            body += '<signal name="Disconnected"><arg type="s"/><arg type="s"/></signal>'
         if interface == GATT:
             body += m("StartNotify") + m("StopNotify") + m("WriteValue", ["ay", "a{sv}"])
         if interface == "org.bluez.NetworkServer1":
@@ -1981,6 +2027,131 @@ def worker():
             assert not call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
                 "NameHasOwner", "(s)", (NAME,))[0]
             print("PASS: NAP hotplug, single-process SNI actions/state/exit, GTK fallback, panel restart")
+            return
+        if PROXIMITY_LOCK:
+            wait(lambda: len(phone_adverts) == 1, 'ANCS advertisement not registered')
+
+            def reason_signal(interface, reason):
+                bus.emit_signal(None, RECENT, interface, 'Disconnected',
+                                v('(ss)', ('org.bluez.Reason.' + reason, reason)))
+
+            def phone(connected, reason='Timeout'):
+                if PROXIMITY_REASONS:
+                    for bearer in PHONE_BEARERS:
+                        prop_set(None, None, RECENT, bearer, 'Connected', v('b', connected))
+                    if not connected and reason:
+                        reason_signal('org.bluez.Device1', reason)
+                prop_set(None, None, RECENT, 'org.bluez.Device1', 'Connected', v('b', connected))
+
+            def device_menu():
+                return next((r for r in call(NAME, PATH, NAME, 'GetMenu')[0]
+                             if r.get('text') == 'Offline device'), None)
+
+            def select(label):
+                row = device_menu()
+                index = next(i for i, c in enumerate(row['submenu']) if c['text'] == label)
+                call(NAME, PATH, NAME, 'ActivateMenuItem', '(ai)', ([row['id'], index],))
+
+            def sleep_state(sleeping):
+                prop_set(None, None, LOGIN_PATH, LOGIN + '.Manager', 'PreparingForSleep', v('b', sleeping))
+                bus.emit_signal(None, LOGIN_PATH, LOGIN + '.Manager', 'PrepareForSleep', v('(b)', (sleeping,)))
+
+            def power(on):
+                prop_set(None, None, ADAPTER, 'org.bluez.Adapter1', 'Powered', v('b', on))
+
+            phone(True)
+            wait(device_menu, 'connected iPhone absent')
+            label = 'Lock session on disconnect'
+            row = next(c for c in device_menu()['submenu'] if c['text'] == label)
+            assert row['toggle_state'] == 0 and row['sensitive'], row
+            select(label)
+            settings = root_path / 'config/blueman-rs/lock-phones'
+            wait(lambda: settings.exists() and settings.read_text() == '01:23:45:67:89:B0\n',
+                 'lock checkbox was not saved')
+            # Power changes before or after the Connected edge must suppress it.
+            time.sleep(5.2)
+            phone(False)
+            time.sleep(.2)
+            power(False)
+            time.sleep(2.2)
+            assert not desktop['calls'], desktop
+            power(True)
+            phone(True)
+            time.sleep(5.2)
+            if PROXIMITY_REASONS:
+                # A bearer timeout while the other link remains up is insufficient.
+                le = PHONE_BEARERS[0]
+                prop_set(None, None, RECENT, le, 'Connected', v('b', False))
+                reason_signal(le, 'Timeout')
+                time.sleep(2.2)
+                assert not desktop['calls'], desktop
+                # An early aggregate update cannot trigger while Classic still reads up.
+                reason_signal('org.bluez.Device1', 'Timeout')
+                prop_set(None, None, RECENT, 'org.bluez.Device1', 'Connected', v('b', False))
+                time.sleep(2.2)
+                assert not desktop['calls'], desktop
+                phone(True)
+                for reason in ('Unknown', 'Local', 'Remote', 'Suspend', 'Authentication', None):
+                    phone(False, reason)
+                    time.sleep(2.2)
+                    assert not desktop['calls'], (reason, desktop)
+                    phone(True)
+            phone(False)
+            wait(lambda: desktop['calls'] == ['Lock'], 'unexplained drop did not lock')
+            phone(True)
+            wait(lambda: desktop['calls'] == ['Lock', 'Unlock'], 'reconnect did not unlock its own lock')
+            # A short flap or an explicit disconnect must not lock.
+            phone(False)
+            time.sleep(.2)
+            phone(True)
+            time.sleep(2.2)
+            select('Disconnect')
+            wait(lambda: RECENT in disconnected, 'explicit disconnect was not sent')
+            phone(False)
+            time.sleep(2.2)
+            assert desktop['calls'] == ['Lock', 'Unlock'], desktop
+            phone(True)
+            # Cancel a queued lock when suspend starts, including if the device reconnects during sleep.
+            phone(False)
+            time.sleep(.2)
+            sleep_state(True)
+            phone(True)
+            time.sleep(2.2)
+            assert desktop['calls'] == ['Lock', 'Unlock'], desktop
+            saver_active(True)
+            sleep_state(False)
+            phone(False)
+            phone(True)
+            time.sleep(5.2)
+            assert desktop['calls'] == ['Lock', 'Unlock'], desktop
+            # A lock already present on loss is never claimed by the applet.
+            phone(False)
+            wait(lambda: desktop['calls'] == ['Lock', 'Unlock', 'Lock'], 'drop did not request lock')
+            phone(True)
+            time.sleep(2.2)
+            assert desktop['calls'] == ['Lock', 'Unlock', 'Lock'], desktop
+            saver_active(False)
+            phone(False)
+            expected = ['Lock', 'Unlock', 'Lock', 'Lock']
+            wait(lambda: desktop['calls'] == expected, 'second unexplained drop did not lock')
+            phone(True)
+            time.sleep(.2)
+            sleep_state(True)
+            time.sleep(2.2)
+            assert desktop['calls'] == expected, desktop
+            sleep_state(False)
+            select(label)
+            wait(lambda: settings.read_text() == '', 'lock checkbox was not cleared')
+            phone(False)
+            time.sleep(2.2)
+            assert desktop['calls'] == expected, desktop
+            process.terminate()
+            assert process.wait(timeout=5) == 0
+            _, stderr = process.communicate()
+            process = None
+            assert all(line.startswith('iPhone auto-connect: ANCS solicitation registered')
+                       for line in stderr.splitlines()), stderr
+            print('PASS: iPhone workstation lock, reconnect ownership, checkbox persistence, manual disconnect, power and suspend')
             return
         if AUTOCONNECT_PHONE:
             wait(lambda: len(phone_adverts)==1,'ANCS solicitation did not register')

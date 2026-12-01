@@ -174,6 +174,7 @@ impl App {
         if self.pending_power.replace(true) {
             return Err("a power change is already in progress".into());
         }
+        self.proximity_lock.radio_changed();
         self.refresh();
         let result = async {
             if powered && self.hard_blocked() {
@@ -338,6 +339,7 @@ impl App {
                 .and_then(|value| value.get::<bool>())
             {
                 if connected != get::<bool>(old, "Connected") {
+                    self.proximity_connection(path, connected);
                     if self.enabled("ConnectionNotifier") && !self.is_extension_control(path, old) {
                         let props = self.properties(path, DEVICE).unwrap_or_default();
                         self.notify(
