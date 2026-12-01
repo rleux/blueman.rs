@@ -24,6 +24,7 @@ MPRIS_MULTI = "--mpris-multi" in sys.argv
 AMS = "--ams" in sys.argv or MPRIS_MULTI
 SEND_FILES_MENU = "--send-files-menu" in sys.argv
 LIFECYCLE = "--lifecycle" in sys.argv
+NAP = "--nap" in sys.argv
 AUTOCONNECT_RETRY = "--autoconnect-retry" in sys.argv
 AUTOCONNECT = "--autoconnect" in sys.argv or AUTOCONNECT_RETRY
 CONNECTIONS = "--connections" in sys.argv
@@ -63,6 +64,10 @@ NM_PATH = "/org/freedesktop/NetworkManager"
 NM_DEVICE = NM_PATH + "/Devices/1"
 NM_ACTIVE = NM_PATH + "/ActiveConnection/1"
 calls = []
+nap = {"active": {}, "servers": {}, "profiles": [], "next": 0, "seeds": {}, "devices": {}, "seed_next": 0,
+       "hold_seed": False, "held_seed": [],
+       "hold_activation": False, "hold_register": False, "held_activation": [], "held_register": [],
+       "activating": False, "fail_get": False, "fail_activation": False, "fail_register": False, "fail_unregister": False}
 disconnected = []
 notifications = {}
 notification_ids = {"next": 1}
@@ -106,7 +111,7 @@ shared = root_path / "shared"
 shared.mkdir()
 shutil.copy("/usr/share/glib-2.0/schemas/org.blueman.gschema.xml", root_path)
 extra_settings = ""
-if LIFECYCLE or AUTOCONNECT or CONNECTIONS or SEND_FILES_MENU or AMS or ANCS:
+if LIFECYCLE or AUTOCONNECT or CONNECTIONS or SEND_FILES_MENU or AMS or ANCS or NAP:
     extra_settings = "[org.blueman.general]\nplugin-list=['!Edifier', '!Logitech', '!StatusIcon']\n"
 if LIFECYCLE:
     extra_settings += "[org.blueman.network]\nnap-enable=true\n"
@@ -260,6 +265,105 @@ def method(connection, sender, path, interface, member, parameters, invocation):
     calls.append((member, args))
     if member == "RegisterStatusNotifierItem":
         tray_registrations.append((sender, args[0]))
+    if (NAP or LIFECYCLE) and interface == "org.bluez.NetworkServer1":
+        if member == "Register":
+            assert args[0] == "nap" and args[1].startswith("btpan"), args
+            assert len(nap["active"]) == 1, nap
+            active = next(iter(nap["active"]))
+            assert objects[active][NM + ".Connection.Active"]["State"].unpack() == 2, "NAP advertised before IP sharing was ready"
+            if nap["fail_register"]:
+                nap["fail_register"] = False
+                invocation.return_dbus_error("org.bluez.Error.Failed", "test NAP registration failure")
+                return
+            def finish_registration():
+                assert path not in nap["servers"], "duplicate NAP registration"
+                nap["servers"][path] = (sender,args[1])
+                invocation.return_value(v("()",()))
+                return False
+            if nap["hold_register"]:
+                nap["hold_register"] = False
+                nap["held_register"].append(finish_registration)
+                return
+            finish_registration()
+        else:
+            assert member == "Unregister" and args == ("nap",), (member,args)
+            if nap["fail_unregister"]:
+                nap["fail_unregister"] = False
+                invocation.return_dbus_error("org.bluez.Error.Failed", "test NAP unregister failure")
+                return
+            nap["servers"].pop(path,None)
+            invocation.return_value(v("()",()))
+        return
+    if member == "AddConnectionUnsaved":
+        settings = args[0]
+        assert settings["connection"]["type"] == "bridge" and not settings["connection"]["autoconnect"]
+        assert settings["ipv4"]["method"] == settings["ipv6"]["method"] == "disabled"
+        nap["seed_next"] += 1
+        profile = NM_PATH + "/Settings/Seed" + str(nap["seed_next"])
+        device = NM_PATH + "/Devices/Seed" + str(nap["seed_next"])
+        interface_name = settings["connection"]["interface-name"]
+        nap["seeds"][profile] = device
+        nap["devices"][device] = {"interface":interface_name,"active":None}
+        objects[device] = {NM + ".Device":{"Interface":v("s",interface_name),"DeviceType":v("u",13),"Real":v("b",False)}}
+        register(device,NM + ".Device",'<property name="Interface" type="s" access="read"/><property name="DeviceType" type="u" access="read"/><property name="Real" type="b" access="read"/>')
+        register(profile,NM + ".Settings.Connection",m("Delete"))
+        def finish_seed():
+            invocation.return_value(v("(o)",(profile,)))
+            return False
+        if nap["hold_seed"]:
+            nap["hold_seed"] = False
+            nap["held_seed"].append(finish_seed)
+        else: finish_seed()
+        return
+    if member == "Delete" and path in nap["seeds"]:
+        device = nap["seeds"].pop(path)
+        if nap["devices"][device]["active"] is None: nap["devices"].pop(device)
+        invocation.return_value(v("()",()))
+        return
+    if member == "GetAllDevices":
+        invocation.return_value(v("(ao)",([NM_DEVICE]+list(nap["devices"]),)))
+        return
+    if member == "AddAndActivateConnection2":
+        settings,device,specific,options = args
+        assert specific == "/", args
+        if device not in nap["devices"] or nap["devices"][device]["interface"] != settings["connection"]["interface-name"]:
+            invocation.return_dbus_error("org.freedesktop.NetworkManager.UnknownDevice", "Failed to find a compatible device for this connection")
+            return
+        assert options == {"persist":"volatile","bind-activation":"dbus-client"}, options
+        assert settings["connection"]["type"] == "bridge"
+        assert not settings["connection"]["autoconnect"]
+        assert settings["ipv4"] == {"method":"shared","never-default":True,"may-fail":False}, settings
+        assert settings["ipv6"]["method"] == "disabled" and not settings["bridge"]["stp"]
+        if nap["fail_activation"]:
+            nap["fail_activation"] = False
+            invocation.return_dbus_error("org.freedesktop.NetworkManager.PermissionDenied", "test sharing denied")
+            return
+        assert not nap["active"], "overlapping bridge activation"
+        nap["next"] += 1
+        active = NM_PATH + "/ActiveConnection/Sharing" + str(nap["next"])
+        objects[active] = {NM + ".Connection.Active": {"State":v("u",1 if nap["activating"] else 2)}}
+        register(active,NM + ".Connection.Active",'<property name="State" type="u" access="readwrite"/>')
+        nap["active"][active] = sender
+        nap["devices"][device]["active"] = active
+        nap["profiles"].append(settings)
+        def finish_activation():
+            invocation.return_value(v("(ooa{sv})",(NM_PATH + "/Settings/Sharing" + str(nap["next"]),active,{})))
+            return False
+        if nap["hold_activation"]:
+            nap["hold_activation"] = False
+            nap["held_activation"].append(finish_activation)
+        else: finish_activation()
+        return
+    if member == "DeactivateConnection" and args[0] in nap["active"]:
+        assert not nap["servers"], "bridge removed before its NAP servers"
+        nap["active"].pop(args[0])
+        for device,info in list(nap["devices"].items()):
+            if info["active"] == args[0]:
+                info["active"] = None
+                if device not in nap["seeds"].values(): nap["devices"].pop(device)
+        prop_set(None,None,args[0],NM + ".Connection.Active","State",v("u",4))
+        invocation.return_value(v("()",()))
+        return
     if AUTOCONNECT_RETRY and path == RECENT and member == "Connect":
         connection_ops.append(time.monotonic())
         invocation.return_dbus_error("org.bluez.Error.Failed", "device is powered off")
@@ -554,6 +658,11 @@ def method(connection, sender, path, interface, member, parameters, invocation):
 
 
 def prop_get(connection, sender, path, interface, prop):
+    if NAP and interface == NM + ".Connection.Active" and path in nap["active"] and nap["fail_get"]:
+        nap["fail_get"] = False
+        snapshot = objects[path][interface][prop]
+        prop_set(connection,sender,path,interface,"State",v("u",4))
+        return snapshot
     return objects[path][interface][prop]
 
 
@@ -589,8 +698,10 @@ register("/org/bluez/obex", "org.bluez.obex.AgentManager1", m("RegisterAgent", [
 register("/org/freedesktop/Notifications", "org.freedesktop.Notifications", m("Notify", ["s", "u", "s", "s", "s", "as", "a{sv}", "i"], ["u"]) + m("CloseNotification", ["u"]))
 register("/org/blueman/mechanism", "org.blueman.Mechanism", m("SetRfkillState", ["b"])
     + m("ReloadNetwork") + m("OpenRFCOMM", ["d"]) + m("CloseRFCOMM", ["d"]))
-register(NM_PATH, NM, m("GetDeviceByIpIface", ["s"], ["o"]) + m("ActivateConnection", ["o", "o", "o"], ["o"]) + m("DeactivateConnection", ["o"]))
-register(NM_PATH + "/Settings", NM + ".Settings", m("ListConnections", outputs=["ao"]) + m("AddConnection", ["a{sa{sv}}"], ["o"]))
+register(NM_PATH, NM, m("GetDeviceByIpIface", ["s"], ["o"]) + m("ActivateConnection", ["o", "o", "o"], ["o"]) + m("DeactivateConnection", ["o"]) + m("GetAllDevices",outputs=["ao"])
+    + m("AddAndActivateConnection2",["a{sa{sv}}","o","o","a{sv}"],["o","o","a{sv}"]))
+register(NM_PATH + "/Settings", NM + ".Settings", m("ListConnections", outputs=["ao"]) + m("AddConnection", ["a{sa{sv}}"], ["o"])
+    + m("AddConnectionUnsaved",["a{sa{sv}}"],["o"]))
 for path, interfaces in objects.items():
     for interface, props in interfaces.items():
         body = "".join(f'<property name="{name}" type="{value.get_type_string()}" access="readwrite"/>' for name, value in props.items())
@@ -625,6 +736,154 @@ def worker():
         assert registered.wait(10), "pairing agent was not registered"
         assert (profile_cache / "current" / "index.bin").is_file(), "daemon did not compile profile database"
         assert obex_registered.wait(5), "OBEX agent was not registered"
+        if NAP:
+            def sharing_menu():
+                return next(r for r in call(NAME,PATH,NAME,"GetMenu")[0] if r.get("text") == "Share Internet")
+            def toggle():
+                row = sharing_menu()
+                call(NAME,PATH,NAME,"ActivateMenuItem","(ai)",([row["id"]],))
+            def retry():
+                if sharing_menu()["toggle_state"] == 1:
+                    toggle()
+                    wait(stopped,"sharing did not stop before retry")
+                toggle()
+            def active(): return len(nap["servers"]) == 1 and len(nap["active"]) == 1
+            def stopped(): return not nap["servers"] and not nap["active"] and not nap["seeds"] and not nap["devices"]
+            def failed(): return "Sharing failed:" in sharing_menu().get("tooltip", "")
+            assert stopped() and not nap["profiles"]
+            menu = call(NAME,PATH,NAME,"GetMenu")[0]
+            index = next(i for i,row in enumerate(menu) if row.get("text") == "Share Internet")
+            assert menu[index+1]["text"] == "_Local Services…", menu
+            assert "submenu" not in sharing_menu()
+            assert sharing_menu()["toggle_type"] == "checkmark"
+            assert sharing_menu()["toggle_state"] == 0
+            toggle()
+            wait(active,"NAP sharing did not start")
+            assert sharing_menu()["toggle_state"] == 1
+            assert not nap["seeds"], "temporary bridge setup profile was retained"
+            assert not any(member in ("ReloadNetwork","EnableNetwork") for member,_ in calls), "legacy network helper still used"
+            # Powered adapters share one bridge and DHCP/NAT lifetime.
+            other = "/org/bluez/hci1"
+            objects[other] = {"org.bluez.Adapter1":{"Address":v("s","11:22:33:44:55:66"),"Powered":v("b",True)},"org.bluez.NetworkServer1":{}}
+            register(other,"org.bluez.Adapter1",'<property name="Powered" type="b" access="readwrite"/><property name="Address" type="s" access="read"/>')
+            register(other,"org.bluez.NetworkServer1",m("Register",["s","s"])+m("Unregister",["s"]))
+            bus.emit_signal(None,"/","org.freedesktop.DBus.ObjectManager","InterfacesAdded",v("(oa{sa{sv}})",(other,objects[other])))
+            wait(lambda:len(nap["servers"])==2,"second adapter was not registered")
+            assert len(nap["profiles"]) == 1
+            prop_set(None,None,ADAPTER,"org.bluez.Adapter1","Powered",v("b",False))
+            wait(lambda:set(nap["servers"])=={other},"powered-off adapter still advertised NAP")
+            prop_set(None,None,other,"org.bluez.Adapter1","Powered",v("b",False))
+            wait(stopped,"last powered adapter did not release bridge")
+            prop_set(None,None,ADAPTER,"org.bluez.Adapter1","Powered",v("b",True))
+            wait(active,"power-on did not restore sharing")
+            toggle()
+            wait(stopped,"toggle off did not remove NAP and bridge")
+            # Disable before NM returns the temporary device-creation profile.
+            nap["hold_seed"] = True
+            before = len(nap["profiles"])
+            toggle()
+            wait(lambda:nap["held_seed"],"bridge setup reply was not held")
+            toggle()
+            GLib.idle_add(nap["held_seed"].pop())
+            wait(stopped,"late bridge setup reply leaked a profile")
+            assert len(nap["profiles"]) == before, "cancelled setup activated sharing"
+            # Disable while AddAndActivateConnection2 is outstanding.
+            nap["hold_activation"] = True
+            toggle()
+            wait(lambda:nap["held_activation"],"activation reply was not held")
+            before = sum(member=="Register" for member,_ in calls)
+            toggle()
+            GLib.idle_add(nap["held_activation"].pop())
+            wait(stopped,"late activation reply leaked bridge")
+            assert sum(member=="Register" for member,_ in calls)==before
+            # Cancel an activation still negotiating its IP configuration.
+            nap["activating"] = True
+            toggle()
+            wait(lambda:nap["active"],"activation wait did not start")
+            old = next(iter(nap["active"]))
+            prop_set(None,None,ADAPTER,"org.bluez.Adapter1","Powered",v("b",False))
+            wait(stopped,"power-off did not cancel activation wait")
+            prop_set(None,None,old,NM + ".Connection.Active","State",v("u",2))
+            time.sleep(.15)
+            assert stopped(), "stale NM state restarted sharing"
+            nap["activating"] = False
+            prop_set(None,None,ADAPTER,"org.bluez.Adapter1","Powered",v("b",True))
+            wait(active,"activation after cancellation failed")
+            toggle(); wait(stopped,"cleanup before held registration failed")
+            nap["hold_register"] = True
+            toggle()
+            wait(lambda:nap["held_register"],"registration reply was not held")
+            toggle()
+            GLib.idle_add(nap["held_register"].pop())
+            wait(stopped,"stale registration reply leaked NAP")
+            # An active failure during an outstanding BlueZ call must not be missed.
+            nap["hold_register"] = True
+            toggle()
+            wait(lambda:nap["held_register"],"second registration reply was not held")
+            old = next(iter(nap["active"]))
+            prop_set(None,None,old,NM + ".Connection.Active","State",v("u",4))
+            wait(failed,"active failure during registration was ignored")
+            GLib.idle_add(nap["held_register"].pop())
+            wait(stopped,"active failure during registration leaked sharing")
+            toggle() # Clear the saved enabled intent before the next startup test.
+            wait(lambda:sharing_menu()["toggle_state"]==0,"saved enable intent did not clear")
+            # A failure signal arriving before an older Get(State=active) reply wins.
+            nap["fail_get"] = True
+            before = sum(member=="Register" for member,_ in calls)
+            toggle()
+            wait(lambda:stopped() and failed(),"new failure was lost behind stale Get state")
+            assert sum(member=="Register" for member,_ in calls) == before
+            toggle()
+            wait(lambda:sharing_menu()["toggle_state"]==0,"enable intent did not clear after state race")
+            # A denied activation is visible and never retried in a loop.
+            nap["fail_activation"] = True
+            toggle()
+            wait(failed,"activation failure not shown")
+            before = len(calls)
+            prop_set(None,None,DEVICE,"org.bluez.Device1","RSSI",v("n",-40))
+            call(NAME,PATH,NAME,"SetPluginConfig","(sb)",("StatusIcon",False))
+            time.sleep(.2)
+            assert not any(member=="AddAndActivateConnection2" for member,_ in calls[before:])
+            retry(); wait(active,"manual retry did not start sharing")
+            old = next(iter(nap["active"]))
+            prop_set(None,None,old,NM + ".Connection.Active","State",v("u",4))
+            wait(lambda:stopped() and failed(),"NM active failure left NAP registered")
+            retry(); wait(active,"retry after active failure did not recover")
+            toggle(); wait(stopped,"stop before registration failure failed")
+            nap["fail_register"] = True
+            toggle()
+            wait(lambda:stopped() and failed(),"registration failure did not roll back bridge")
+            retry(); wait(active,"retry after registration failure did not recover")
+            # Plugin and daemon lifetimes cannot leave a server pointing to an absent bridge.
+            call(NAME,PATH,NAME,"SetPluginConfig","(sb)",("Networking",False))
+            wait(stopped,"disabled plugin retained sharing")
+            call(NAME,PATH,NAME,"SetPluginConfig","(sb)",("Networking",True))
+            wait(active,"plugin re-enable did not restore sharing")
+            nap["servers"].clear()
+            call("org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","ReleaseName","(s)",("org.bluez",))
+            wait(stopped,"BlueZ loss retained shared bridge")
+            call("org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","RequestName","(su)",("org.bluez",0))
+            wait(active,"BlueZ restart did not restore sharing")
+            call("org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","ReleaseName","(s)",(NM,))
+            wait(stopped,"NetworkManager loss retained NAP")
+            call("org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","RequestName","(su)",(NM,0))
+            wait(active,"NetworkManager restart did not restore sharing")
+            nap["fail_unregister"] = True
+            toggle()
+            wait(lambda:stopped() and failed(),"failed unregister did not clean up owned resources")
+            toggle(); wait(lambda:active() and not failed(),"sharing checkbox did not recover after cleanup error")
+            process.terminate()
+            _, stderr = process.communicate(timeout=5)
+            process = None
+            assert stopped(), "shutdown retained owned sharing resources"
+            assert stderr.splitlines() == [
+                "blueman-rs: NetworkManager connection failed",
+                "blueman-rs: GDBus.Error:org.freedesktop.NetworkManager.PermissionDenied: test sharing denied",
+                "blueman-rs: GDBus.Error:org.bluez.Error.Failed: test NAP registration failure",
+                "blueman-rs: GDBus.Error:org.bluez.Error.Failed: test NAP unregister failure",
+            ],stderr
+            print("NAP PASS: shared bridge, volatile ownership, menu, multi-adapter/power lifecycle, late replies, cancellation, failures/retry, daemon restarts and shutdown cleanup")
+            return
         if "--ble-no-cache" in sys.argv:
             ancs["fail"] = False
             def pending_menu():
@@ -1161,6 +1420,7 @@ def worker():
             wait(lambda: registrations() == 1, "initial NAP registration missing")
             for removed in (["org.bluez.NetworkServer1"], list(objects[ADAPTER])):
                 saved = {interface: objects[ADAPTER].pop(interface) for interface in removed}
+                nap["servers"].pop(ADAPTER,None)
                 bus.emit_signal(None, "/", "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved",
                     v("(oas)", (ADAPTER, removed)))
                 time.sleep(0.3)
@@ -1191,6 +1451,14 @@ def worker():
             tray_call("com.canonical.dbusmenu", "Event", "(isvu)",
                 (disconnect[0], "clicked", v("i", 0), 0), menu=True)
             wait(lambda: DEVICE in disconnected, "submenu click did not reach its device action")
+            share = next(row for row in initial[2] if row[1].get("label") == "Share Internet")
+            assert share[1]["toggle-state"] == 1
+            tray_call("com.canonical.dbusmenu", "Event", "(isvu)",
+                (share[0], "clicked", v("i", 0), 0), menu=True)
+            wait(lambda: not nap["servers"], "tray click did not reach the backend")
+            wait(lambda: next(row for row in tray_layout()[2]
+                if row[1].get("label") == "Share Internet")[1]["toggle-state"] == 0,
+                "backend change did not update the tray")
             # Neither changing renderer nor a panel restart may restart the application.
             previous = len(tray_registrations)
             call(NAME, PATH, NAME, "SetPluginConfig", "(sb)", ("StatusNotifierItem", False))
@@ -1228,7 +1496,7 @@ def worker():
             process = None
             assert not call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
                 "NameHasOwner", "(s)", (NAME,))[0]
-            print("PASS: serial helper signature, NAP hotplug, unified SNI actions and exit, GTK fallback, panel restart")
+            print("PASS: NAP hotplug, single-process SNI actions/state/exit, GTK fallback, panel restart")
             return
         if AUTOCONNECT_RETRY:
             wait(lambda: len(connection_ops) == 1, "first automatic connection missing", timeout=36)

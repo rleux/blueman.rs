@@ -262,6 +262,9 @@ impl App {
                 }
             }
         }
+        if self.enabled("Networking") {
+            menu.push(self.network_sharing_row());
+        }
         if self.enabled("StandardItems") {
             menu.push(Row::separator(21 << 8));
         }
@@ -549,6 +552,7 @@ impl App {
                 )
                 .await?;
             }
+            Action::NetworkSharing(enabled) => self.set_network_sharing(enabled)?,
             Action::Plugins => self.show_plugins(),
             Action::About => {
                 let dialog = gtk::AboutDialog::builder()

@@ -94,6 +94,7 @@ pub enum Action {
     None,
     Power,
     Discoverable,
+    NetworkSharing(bool),
     Disconnect(String),
     Launch(String),
     SendFiles(String),

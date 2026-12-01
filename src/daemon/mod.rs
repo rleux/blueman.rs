@@ -122,8 +122,7 @@ pub struct App {
     transfer: transfer::Transfers,
     serial: serial::Serial,
     extensions: extensions::Extensions,
-    nap_registered: RefCell<BTreeSet<String>>,
-    dns_monitor: RefCell<Option<gio::FileMonitor>>,
+    sharing: network::sharing::Sharing,
     inhibition: Cell<u32>,
     plugin_window: RefCell<Option<gtk::Window>>,
     tray: RefCell<Option<crate::tray::Tray>>,
@@ -358,7 +357,10 @@ impl App {
                                 if interfaces.iter().any(|interface| {
                                     interface == ADAPTER || interface == "org.bluez.NetworkServer1"
                                 }) {
-                                    app.nap_registered.borrow_mut().remove(path.as_str());
+                                    app.sharing.registered.borrow_mut().remove(path.as_str());
+                                    app.sharing
+                                        .revision
+                                        .set(app.sharing.revision.get().wrapping_add(1));
                                 }
                                 if interfaces.iter().any(|interface| interface == ADAPTER) {
                                     app.connections.forget_adapter(path.as_str());
@@ -415,8 +417,12 @@ impl App {
                             props.remove(key);
                         }
                     }
-                    if interface == ADAPTER && changed.contains_key("Powered") {
+                    if interface == ADAPTER
+                        && (changed.contains_key("Powered")
+                            || invalidated.iter().any(|key| key == "Powered"))
+                    {
                         app.connections.forget_adapter(path);
+                        app.update_network();
                     }
                     if interface == DEVICE {
                         app.connections.observed(&app, path, &changed);
@@ -458,6 +464,7 @@ impl App {
                                     .or_default()
                                     .insert(interface, props);
                                 app.update_extensions();
+                                app.update_network();
                                 app.refresh();
                             }
                             Ok(())
@@ -506,8 +513,9 @@ impl App {
                     app.connections.clear();
                     app.bluez_owner.borrow_mut().clear();
                     app.objects.borrow_mut().clear();
-                    app.nap_registered.borrow_mut().clear();
+                    app.sharing.registered.borrow_mut().clear();
                     app.update_extensions();
+                    app.update_network();
                     app.bluez_agent_lost();
                     app.refresh();
                     app.update_autoconnect();
@@ -593,8 +601,7 @@ pub fn run() -> Result<()> {
         transfer: transfer::Transfers::default(),
         serial: serial::Serial::default(),
         extensions: extensions::Extensions::startup(inspect),
-        nap_registered: RefCell::new(BTreeSet::new()),
-        dns_monitor: RefCell::new(None),
+        sharing: network::sharing::Sharing::default(),
         inhibition: Cell::new(0),
         plugin_window: RefCell::new(None),
         tray: RefCell::new(None),
@@ -637,7 +644,7 @@ pub fn run() -> Result<()> {
     app.watch_transfers()?;
     app.watch_settings();
     app.watch_profile_database();
-    app.watch_dns();
+    app.watch_network();
     app.refresh();
     glib::source::unix_signal_add_local(1, || {
         with_app(|app| app.schedule_profile_reload());

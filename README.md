@@ -1,49 +1,48 @@
 # blueman-rs
 
-A Rust replacement for the Blueman Bluetooth applet and tray. One process
-manages BlueZ devices and plugins, renders the tray, and handles menu actions.
-It exposes both the original `org.blueman.Applet` D-Bus API and the separate
-`Menu`, `StatusIcon`, and `PowerManager` interfaces used by Blueman clients.
+A Rust Bluetooth applet with an embedded tray icon. One process owns device
+state, pairing and transfer dialogs, protocol extensions, Internet sharing,
+and the tray menu. The tray uses StatusNotifierItem with D-Bus menus, with a
+GTK3 status icon fallback. Panel restarts recreate the tray without restarting
+device sessions.
 
-The tray uses StatusNotifierItem and D-Bus menus when the panel supports them,
-with a GTK3 status icon and popup menu as a fallback. Panel restarts recreate
-the tray while retaining device sessions.
-
-Compiled device profiles add controls for Edifier W820NB and W830NB headphones
-and read-only status for Logitech M650 and Pebble mice. The applet also exposes
-iPhone media controls over MPRIS, mirrors iPhone notifications, and provides
-experimental AirPods controls.
+Supports the original Blueman plugins used on the development machine, plus
+Edifier, Logitech, AirPods, AMS, and ANCS extensions. Existing Blueman D-Bus APIs
+remain available for companion tools; the embedded tray calls the backend
+directly.
 
 ## Build and run
 
-Build with Rust, Cargo, GTK3 development headers, and `pkg-config`. The applet
-uses the installed BlueZ service and Blueman settings and companion programs.
-Install the build dependencies on Debian or Ubuntu with the following commands.
+Requires Rust/Cargo, GTK3 development packages, and pkg-config. On Debian/Ubuntu:
 
 ```sh
 sudo apt install build-essential pkg-config libgtk-3-dev
-cargo build --release --workspace --locked
+cargo build --release --locked --workspace --bins
 ./target/release/blueman-rs --inspect
+./target/release/blueman-rs
 ```
 
-`--inspect` reads the BlueZ object snapshot and Blueman settings and prints the
-resulting applet state. To launch the applet, stop any running Blueman applet
-and run `./target/release/blueman-rs`. It claims `org.blueman.Applet`, registers
-the enabled pairing and OBEX agents, and creates the tray when the `StatusIcon`
-plugin is enabled. Use `--loglevel debug` or `--syslog` to configure logging.
+`--inspect` reads state without creating the applet or tray. `--loglevel debug`
+and `--syslog` retain the original logging options. The normal application owns
+`org.blueman.Applet` and refuses to start while another applet owns that name.
 
-To install the release applet, profile compiler, and bundled profiles under
-`/usr/local`, run `sudo tools/install-release.sh`. The applet is installed as
-`blueman-applet` for desktop-session startup.
+`tools/install-release.sh` installs the unified executable as
+`/usr/local/bin/blueman-applet`, plus the profile compiler and KDL catalogue.
+Run the installer as root; it does not invoke sudo. It removes the former
+`/usr/local/bin/blueman-tray`, which is no longer needed. Stop the previously
+installed applet and tray before launching the unified applet.
+
+`src/tray.rs` connects backend state and actions to `src/sni.rs` and
+`src/legacy.rs`. GTK3's deprecated StatusIcon has no high-level gtk-rs binding;
+a small GLib wrapper binds its type.
 
 ## Checks
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --workspace --locked
 cargo build --workspace --locked
-/usr/bin/python3 tests/install-profiles.py
 dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs
 dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --w830
 dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --send-files-menu
@@ -58,33 +57,48 @@ dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/de
 dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --edifier-connect-retry-reset
 ```
 
-The integration test requires the Blueman GSettings schemas, Python PyGObject,
-D-Bus, and Xvfb (`blueman`, `python3-gi`, `dbus-daemon`, `xvfb`, and `xauth`
-on Debian or Ubuntu). It runs the applet on a private session bus against fake
-services with in-memory settings and a virtual display.
+The integration checks require PyGObject and Xvfb. They use private D-Bus buses,
+fake BlueZ/OBEX/NetworkManager services, and a virtual display; they never toggle
+real Bluetooth or disconnect devices. The lifecycle check covers embedded SNI
+registration, menu actions and updates, GTK fallback, panel restarts, and keeping
+the backend and tray in the same process.
+
+Manual panel checks remain necessary for GTK mouse/keyboard interaction and
+desktop-specific rendering. No memory or CPU improvement is claimed yet.
+
+## Native applet
+
+Build and inspect without changing the running applet:
+
+```sh
+cargo build --release --locked --bin blueman-rs
+./target/release/blueman-rs --inspect
+```
+
+`--inspect` reads BlueZ's object snapshot and Blueman's existing settings. It does
+not own `org.blueman.Applet`, register pairing/OBEX agents, or change adapter state.
+The normal command owns that name and refuses to start while another applet owns
+it.
 
 Connected devices advertising OBEX Object Push (UUID 0x1105) have a **Send Files…**
 action in their device submenu. It opens the file chooser with that device and
 its adapter already selected. Devices without Object Push support have no send
 action; there is no global send-files item.
 
-## Implementation
-
-The implementation uses one GLib main loop and GIO D-Bus calls. The SNI backend
-exports its D-Bus objects through zbus and dispatches actions to the GLib main
-context.
+The implementation uses one GLib main loop and GIO D-Bus calls:
 
 | File | Responsibilities |
 | --- | --- |
 | `crates/device-profile` | Owned profile schema and optional binary format shared by the runtime and compiler |
 | `crates/profilec` | Standalone KDL-to-binary compiler; parser dependencies stay here |
-| `profiles/` | KDL device descriptions and configuration reference |
+| `profiles/` | KDL descriptions of the four built-in devices and configuration reference |
 | `src/daemon/mod.rs` | BlueZ object cache, adapter/device/battery signals, startup and shutdown |
 | `src/daemon/dbus.rs` | Old and split applet APIs, status/menu generation, standard menu actions |
 | `src/daemon/plugins.rs` | Plugin switches, power/rfkill, autoconnect, notifications, game-controller screensaver inhibition |
 | `src/daemon/agent.rs` | PIN/passkey/confirmation/service authorization dialogs, cancellation, default-agent registration |
 | `src/daemon/connection.rs` | Device-independent connection queue, whole-device/profile dispatch, retry scheduling and recent history |
-| `src/daemon/network.rs` | NetworkManager PAN/DUN, NAP bridge configuration and DNS-change monitoring |
+| `src/daemon/network.rs` | NetworkManager PAN/DUN clients and cancellable activation tracking |
+| `src/daemon/network/sharing.rs` | NAP advertising, shared IPv4 bridge, tray controls and lifecycle cleanup |
 | `src/daemon/serial.rs` | SDP lookup through `sdptool`, Linux RFCOMM TTY creation, mechanism/watchers, configured serial scripts |
 | `src/daemon/transfer.rs` | OBEX authorization, trusted-device policy, transfer completion, collision-safe file delivery |
 | `src/daemon/model.rs` | Menu wire format, version-tolerant settings, device-address and UUID parsing |
@@ -96,9 +110,6 @@ context.
 | `src/daemon/edifier.rs` | Audio/control association, connection lifecycle and normalization of codec replies |
 | `src/daemon/edifier_protocol.rs` | Separate W820NB V1 and W830NB V2 framing/decoding and captured-frame tests |
 | `src/daemon/logitech.rs` | Read-only HID++ backend, identity validation and getter queries |
-| `src/tray.rs` | Backend selection, state updates, and menu action dispatch |
-| `src/sni.rs` | StatusNotifierItem, D-Bus menus, and panel update signals |
-| `src/legacy.rs` | GTK3 status icon and popup menu, including markup and tooltips |
 
 The device backends use the extension runtime. Immutable profiles are shared
 between sessions; each device keeps its own busy/error state and typed value cache.
@@ -284,7 +295,7 @@ Menu StatusIcon PowerManager KillSwitch ShowConnected AuthAgent StandardItems
 DBusService SerialManager DisconnectItems AutoConnect DiscvManager NMPANSupport
 StatusNotifierItem RecentConns Networking ExitItem GameControllerWakelock
 NMDUNSupport TransferService ConnectionNotifier
-Edifier Logitech AirPods AMS ANCS
+Edifier
 ```
 
 Existing GSettings are reused, including autoconnect entries stored as old BlueZ
@@ -294,7 +305,7 @@ the implementation does not load Python plugin modules. Plugins outside this
 recorded set, such as NetUsage, PPPSupport, and PulseAudioProfile, are not included.
 
 The device manager, adapter/service preferences, and file-sender windows remain
-the installed Blueman programs. Privileged rfkill, NAP and serial operations use
+the installed Blueman programs. Privileged rfkill and serial operations use
 the installed `blueman-mechanism`. Serial discovery requires `sdptool` from BlueZ.
 These companion programs have not been rewritten.
 
@@ -444,7 +455,67 @@ DPI, firmware and button replies to check parsing, getter restrictions and reply
 matching. Integration tests cover unavailable raw access, refresh, plugin state
 and reconnect without accessing a real mouse.
 
-## AirPods (experimental)
+## Bluetooth Internet sharing (PAN/NAP)
+
+Enable the **Share Internet** checkbox in the main tray menu, immediately before
+**Local Services…**. The **Networking** plugin must be enabled. This offers the computer's
+Internet connection to paired devices that support the Bluetooth PANU client
+role; clients connect to the host's NAP service (`0x1116`). Pairing and service
+authorization continue through the existing BlueZ agent.
+
+NetworkManager creates a private `btpan…` bridge with IPv4 `shared` configuration
+for DHCP, DNS and NAT. It chooses the subnet and follows the host's default
+uplink. IPv6 sharing is not implemented. NetworkManager and its shared-mode
+DHCP/DNS dependency (normally `dnsmasq`, provided by `dnsmasq-base` on Ubuntu)
+are required. Normal NetworkManager/BlueZ authorization applies; the applet does
+not require running as root. Sharing status and setup errors appear in the checkbox tooltip. Toggle sharing
+off and on to retry.
+
+Bridge setup first adds an inactive, unsaved profile so NetworkManager creates
+a software-device placeholder. Activation targets that bridge device explicitly;
+the setup profile is deleted after activation and during failure cleanup. A
+crash in this short setup window can leave an inactive in-memory profile until
+NetworkManager restarts; it cannot auto-connect or share Internet access.
+NAP is registered on powered adapters only after the shared connection becomes
+active. All participating adapters use one bridge. Turning sharing off,
+disabling Networking, losing the last powered adapter, or losing BlueZ removes
+the NAP registrations and owned bridge. A NetworkManager failure also removes
+NAP advertising. The profile is volatile and bound to the applet's D-Bus
+lifetime, so process exit disconnects it and removes the temporary profile.
+Client teardown is delegated to BlueZ's `NetworkServer1.Unregister`. BlueZ 5.72
+has a session-tracking regression: incoming BNEP sessions are not added to the
+server list that Unregister walks. Consequently, a BNEP interface can remain
+after sharing is stopped, although the shared bridge, DHCP and NAT are removed.
+blueman.rs does not force a whole-device Bluetooth disconnect to work around this.
+
+The saved `org.blueman.network nap-enable` preference restores sharing after
+restart; startup never enables it when the preference is false.
+
+This replaces the previous partial `pan1`/Blueman-mechanism setup. NAP no longer
+requires configuring a bridge or DHCP handler through `blueman-services`.
+Existing upstream connections and manually configured bridges are not edited.
+Changing DNS is handled by NetworkManager, without applet-side DNS polling.
+
+Reference: [NetworkManager activation/lifetime API](https://networkmanager.dev/docs/api/1.46.0/gdbus-org.freedesktop.NetworkManager.html),
+[IPv4 sharing](https://networkmanager.dev/docs/api/1.46.0/settings-ipv4.html),
+and [BlueZ network server API](https://bluez.readthedocs.io/en/latest/network-api/).
+
+Simulated D-Bus tests exercise registration order, multiple adapters, power and
+service changes, stale activation/registration replies, cancellation, failures,
+manual retry, daemon restarts and shutdown. A live iPhone check verified DHCP
+assignment and Internet access through the host; the user confirmed sharing works.
+Run the isolated regression test with:
+
+```sh
+dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --nap
+```
+
+## License
+
+GPL-3.0-or-later, matching Blueman. The tray behavior and protocol implementation
+are derived from the Blueman project: https://github.com/blueman-project/blueman.
+
+## AirPods (WIP, hardware untested)
 
 The **AirPods** plugin independently implements the AirPods Accessory Protocol
 (AAP) over a Classic Bluetooth L2CAP control channel, PSM `0x1001`. Pair and
@@ -495,7 +566,7 @@ profiles. They cover handshake ordering, absent optional ACKs, state decoding,
 model selection, command confirmation/timeouts, malformed packets and read
 cancellation. No real Bluetooth connection or hardware validation was performed.
 
-## Apple Media Service
+## Apple Media Service (WIP)
 
 Connection recovery is experimental. BLE activation requires a reachable phone;
 unlocking it may be necessary. Stable iPhone audio relay is not yet verified.
@@ -588,8 +659,3 @@ dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/de
 dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --ams --ble-unavailable
 dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --ancs --ble-no-cache
 ```
-
-## License
-
-GPL-3.0-or-later, matching Blueman. The tray behavior and protocol implementation
-are derived from the Blueman project: https://github.com/blueman-project/blueman.

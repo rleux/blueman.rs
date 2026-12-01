@@ -23,16 +23,19 @@ impl App {
         }) {
             settings.connect_changed(None, move |_, key| {
                 with_app(|app| {
+                    let networking = app.enabled("Networking");
                     if key == "plugin-list" {
                         app.read_enabled();
                     }
                     app.update_extensions();
                     app.refresh();
                     app.update_autoconnect();
-                    app.update_network();
-                    if name == "network" && key != "nap-enable" {
-                        spawn(async move { app.apply_bridge_settings().await });
+                    if (name == "network" && key == "nap-enable")
+                        || networking != app.enabled("Networking")
+                    {
+                        app.reset_network_error();
                     }
+                    app.update_network();
                 })
             });
         }
@@ -71,6 +74,9 @@ impl App {
         self.refresh();
         self.update_autoconnect();
         self.update_wakelock();
+        if name == "Networking" {
+            self.reset_network_error();
+        }
         self.update_network();
         self.emit("", "PluginsChanged", &().to_variant());
         Ok(())
@@ -444,6 +450,7 @@ impl App {
 
     pub fn shutdown(&self) {
         self.tray.borrow_mut().take();
+        self.stop_network_sharing();
         self.stop_profile_reload();
         self.stop_aap();
         self.cancel_pairing();

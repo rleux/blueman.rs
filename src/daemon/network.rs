@@ -1,3 +1,5 @@
+pub(super) mod sharing;
+
 use super::*;
 
 const NM: &str = "org.freedesktop.NetworkManager";
@@ -172,13 +174,19 @@ impl App {
     }
 
     async fn wait_nm_active(&self, path: &str) -> Result<()> {
+        self.wait_nm_active_on(NM, path).await
+    }
+
+    async fn wait_nm_active_on(&self, owner: &str, path: &str) -> Result<()> {
         // A property subscription avoids polling while NetworkManager negotiates the link.
         let (sender, receiver) =
             futures_channel::oneshot::channel::<std::result::Result<(), String>>();
         let sender = std::sync::Arc::new(std::sync::Mutex::new(Some(sender)));
         let callback = sender.clone();
+        let latest = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let changed_state = latest.clone();
         let subscription = self.system.signal_subscribe(
-            Some(NM),
+            Some(owner),
             Some("org.freedesktop.DBus.Properties"),
             Some("PropertiesChanged"),
             Some(path),
@@ -187,6 +195,7 @@ impl App {
             move |_, _, _, _, _, args| {
                 if let Some((_, props, _)) = args.get::<(String, Properties, Vec<String>)>() {
                     if let Some(state) = props.get("State").and_then(|value| value.get::<u32>()) {
+                        *changed_state.lock().unwrap() = Some(state);
                         if state == 2 || state == 4 {
                             if let Some(sender) = callback.lock().unwrap().take() {
                                 let _ = sender.send(if state == 2 {
@@ -200,10 +209,14 @@ impl App {
                 }
             },
         );
-        let result = async {
+        let _subscription = Subscription {
+            bus: &self.system,
+            id: Some(subscription),
+        };
+        async {
             let reply = call(
                 &self.system,
-                NM,
+                owner,
                 path,
                 "org.freedesktop.DBus.Properties",
                 "Get",
@@ -215,34 +228,29 @@ impl App {
                 .as_variant()
                 .and_then(|value| value.get::<u32>())
                 .ok_or("invalid NetworkManager state")?;
+            // A notification received during Get is newer than its property snapshot.
+            let state = latest.lock().unwrap().unwrap_or(state);
             if state == 2 {
                 return Ok(());
             }
             if state == 4 {
                 return Err("NetworkManager connection failed".into());
             }
-            let timeout_sender = sender.clone();
-            let timeout = glib::timeout_add_seconds_local_once(90, move || {
-                if let Some(sender) = timeout_sender.lock().unwrap().take() {
-                    let _ = sender.send(Err("NetworkManager connection timed out".into()));
-                }
-            });
-            let result = receiver
-                .await
-                .map_err(|_| "NetworkManager state subscription closed")?;
-            // The timeout owns its SourceId until it fires; avoid removing an expired source.
-            if result
-                .as_ref()
-                .err()
-                .is_none_or(|error| error != "NetworkManager connection timed out")
-            {
-                timeout.remove();
-            }
-            result.map_err(Into::into)
+            futures_lite::future::race(
+                async {
+                    receiver
+                        .await
+                        .map_err(|_| "NetworkManager state subscription closed")?
+                        .map_err(Into::into)
+                },
+                async {
+                    glib::timeout_future_seconds(90).await;
+                    Err("NetworkManager connection timed out".into())
+                },
+            )
+            .await
         }
-        .await;
-        self.system.signal_unsubscribe(subscription);
-        result
+        .await
     }
 
     pub(super) async fn nm_disconnect(&self, device: &Properties) -> Result<()> {
@@ -274,137 +282,16 @@ impl App {
         }
         Ok(())
     }
+}
 
-    pub fn update_network(self: &Rc<Self>) {
-        let on = self.enabled("Networking") && self.config("network").value("nap-enable", false);
-        if self.bluez_owner.borrow().is_empty() {
-            self.nap_registered.borrow_mut().clear();
-            return;
-        }
-        for (path, _) in self.adapters() {
-            if self.properties(&path, "org.bluez.NetworkServer1").is_none() {
-                continue;
-            }
-            let registered = self.nap_registered.borrow().contains(&path);
-            if on == registered {
-                continue;
-            }
-            if on {
-                self.nap_registered.borrow_mut().insert(path.clone());
-            } else {
-                self.nap_registered.borrow_mut().remove(&path);
-            }
-            let app = self.clone();
-            spawn(async move {
-                let result: Result<()> = async {
-                    if on {
-                        app.apply_bridge_settings().await?;
-                    }
-                    if on {
-                        call(
-                            &app.system,
-                            "org.bluez",
-                            &path,
-                            "org.bluez.NetworkServer1",
-                            "Register",
-                            ("nap", "pan1").to_variant(),
-                        )
-                        .await?;
-                    } else {
-                        call(
-                            &app.system,
-                            "org.bluez",
-                            &path,
-                            "org.bluez.NetworkServer1",
-                            "Unregister",
-                            ("nap",).to_variant(),
-                        )
-                        .await?;
-                    }
-                    Ok(())
-                }
-                .await;
-                if let Err(error) = result {
-                    if on {
-                        app.nap_registered.borrow_mut().remove(&path);
-                    }
-                    app.report(error);
-                }
-                Ok(())
-            });
-        }
-    }
-
-    pub async fn apply_bridge_settings(&self) -> Result<()> {
-        if !self.enabled("Networking") || !self.config("network").value("nap-enable", false) {
-            return Ok(());
-        }
-        let modern = self
-            .config("network")
-            .inner
-            .as_ref()
-            .and_then(|settings| settings.settings_schema())
-            .is_some_and(|schema| schema.has_key("ip4-address"));
-        if modern {
-            if let Some(address) = self.config("network").value("ip4-address", None::<String>) {
-                let netmask = self
-                    .config("network")
-                    .value("ip4-netmask", "255.255.255.0".to_string());
-                let handler = self
-                    .config("network")
-                    .value("dhcp-handler", None::<String>)
-                    .ok_or("no DHCP handler configured")?;
-                call(
-                    &self.system,
-                    "org.blueman.Mechanism",
-                    "/org/blueman/mechanism",
-                    "org.blueman.Mechanism",
-                    "EnableNetwork",
-                    (address, netmask, handler, false).to_variant(),
-                )
-                .await?;
-            }
-        } else {
-            call(
-                &self.system,
-                "org.blueman.Mechanism",
-                "/org/blueman/mechanism",
-                "org.blueman.Mechanism",
-                "ReloadNetwork",
-                ().to_variant(),
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    pub fn watch_dns(&self) {
-        self.system.signal_subscribe(
-            Some("org.freedesktop.resolve1"),
-            Some("org.freedesktop.DBus.Properties"),
-            Some("PropertiesChanged"),
-            Some("/org/freedesktop/resolve1"),
-            Some("org.freedesktop.resolve1.Manager"),
-            gio::DBusSignalFlags::NONE,
-            |_, _, _, _, _, args| {
-                if args
-                    .get::<(String, Properties, Vec<String>)>()
-                    .is_some_and(|(_, changed, _)| changed.contains_key("DNS"))
-                {
-                    with_app(|app| spawn(async move { app.apply_bridge_settings().await }));
-                }
-            },
-        );
-        match gio::File::for_path("/etc/resolv.conf")
-            .monitor_file(gio::FileMonitorFlags::NONE, None::<&gio::Cancellable>)
-        {
-            Ok(monitor) => {
-                monitor.connect_changed(|_, _, _, _| {
-                    with_app(|app| spawn(async move { app.apply_bridge_settings().await }))
-                });
-                *self.dns_monitor.borrow_mut() = Some(monitor);
-            }
-            Err(error) => crate::logging::write(6, error),
+struct Subscription<'a> {
+    bus: &'a gio::DBusConnection,
+    id: Option<gio::SignalSubscriptionId>,
+}
+impl Drop for Subscription<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.bus.signal_unsubscribe(id);
         }
     }
 }
