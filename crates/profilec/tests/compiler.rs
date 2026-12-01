@@ -330,3 +330,33 @@ fn concurrent_helpers_publish_once_and_recheck_freshness_under_the_lock() {
         1
     );
 }
+
+#[test]
+fn aap_profiles_round_trip_and_reject_overlapping_models() {
+    let source = [
+        include_str!("../../../profiles/airpods.kdl"),
+        include_str!("../../../profiles/airpods-noise.kdl"),
+        include_str!("../../../profiles/airpods-adaptive.kdl"),
+    ]
+    .join("\n");
+    let database = compile([("airpods.kdl".into(), source)]).unwrap();
+    let index = decode_index(&database.index).unwrap();
+    assert_eq!(index.entries.len(), 3);
+    for entry in index.entries {
+        let profile = decode_profile(&database.profiles[&entry.id]).unwrap();
+        assert_eq!(profile.backend, Backend::Aap);
+        assert_eq!(IndexEntry::from_profile(&profile), entry);
+    }
+    let noise = include_str!("../../../profiles/airpods-noise.kdl");
+    let overlapping = noise.replace("airpods-noise", "overlapping-model");
+    assert!(
+        compile([("one".into(), noise.into()), ("two".into(), overlapping)])
+            .err()
+            .unwrap()
+            .contains("overlapping SDP")
+    );
+    assert!(parse(&noise.replace("backend=\"aap\"", "backend=\"hidpp\" product=1")).is_err());
+    let mut legacy = database.index;
+    legacy[4..6].copy_from_slice(&1u16.to_le_bytes());
+    assert!(matches!(decode_index(&legacy), Err(Error::Version(1))));
+}

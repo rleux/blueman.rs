@@ -10,7 +10,9 @@ with a GTK3 status icon and popup menu as a fallback. Panel restarts recreate
 the tray while retaining device sessions.
 
 Compiled device profiles add controls for Edifier W820NB and W830NB headphones
-and read-only status for Logitech M650 and Pebble mice.
+and read-only status for Logitech M650 and Pebble mice. The applet also exposes
+iPhone media controls over MPRIS, mirrors iPhone notifications, and provides
+experimental AirPods controls.
 
 ## Build and run
 
@@ -44,6 +46,7 @@ cargo build --workspace --locked
 /usr/bin/python3 tests/install-profiles.py
 dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs
 dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --w830
+dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --send-files-menu
 dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --profile-reload
 dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --profile-reload --w830
 dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --lifecycle
@@ -60,6 +63,11 @@ D-Bus, and Xvfb (`blueman`, `python3-gi`, `dbus-daemon`, `xvfb`, and `xauth`
 on Debian or Ubuntu). It runs the applet on a private session bus against fake
 services with in-memory settings and a virtual display.
 
+Connected devices advertising OBEX Object Push (UUID 0x1105) have a **Send Files…**
+action in their device submenu. It opens the file chooser with that device and
+its adapter already selected. Devices without Object Push support have no send
+action; there is no global send-files item.
+
 ## Implementation
 
 The implementation uses one GLib main loop and GIO D-Bus calls. The SNI backend
@@ -70,7 +78,7 @@ context.
 | --- | --- |
 | `crates/device-profile` | Owned profile schema and optional binary format shared by the runtime and compiler |
 | `crates/profilec` | Standalone KDL-to-binary compiler; parser dependencies stay here |
-| `profiles/` | KDL descriptions of the four built-in devices and configuration reference |
+| `profiles/` | KDL device descriptions and configuration reference |
 | `src/daemon/mod.rs` | BlueZ object cache, adapter/device/battery signals, startup and shutdown |
 | `src/daemon/dbus.rs` | Old and split applet APIs, status/menu generation, standard menu actions |
 | `src/daemon/plugins.rs` | Plugin switches, power/rfkill, autoconnect, notifications, game-controller screensaver inhibition |
@@ -83,7 +91,7 @@ context.
 | `src/daemon/extensions/` | Shared profile matching, session status, action routing, GATT queries and progress notifications |
 | `src/daemon/extensions/catalogue.rs` | Startup freshness, compiler invocation, index matching and fallback selection |
 | `src/daemon/extensions/reload.rs` | Directory monitoring, debounced background rebuilds and atomic catalogue replacement |
-| `src/daemon/extensions/profiles.rs` | Four built-in fallback descriptions for installations without a usable database |
+| `src/daemon/extensions/profiles.rs` | Five built-in fallback descriptions for installations without a usable database |
 | `src/daemon/extensions/controls.rs` | Typed cached values, command encoding, readback verification and menu generation |
 | `src/daemon/edifier.rs` | Audio/control association, connection lifecycle and normalization of codec replies |
 | `src/daemon/edifier_protocol.rs` | Separate W820NB V1 and W830NB V2 framing/decoding and captured-frame tests |
@@ -92,7 +100,7 @@ context.
 | `src/sni.rs` | StatusNotifierItem, D-Bus menus, and panel update signals |
 | `src/legacy.rs` | GTK3 status icon and popup menu, including markup and tooltips |
 
-Both device backends use the extension runtime. Immutable profiles are shared
+The device backends use the extension runtime. Immutable profiles are shared
 between sessions; each device keeps its own busy/error state and typed value cache.
 The `blueman-rs-profile` crate owns the description types and value-range checks;
 GLib device matching, packet codecs, mutable sessions and menu rendering stay in
@@ -140,7 +148,7 @@ load individual profiles as devices connect. The daemon enables the `database`
 feature; no KDL parser is linked into it.
 
 Each record has a 16-byte header: `BTDB`, a little-endian u16 format version
-(currently 1), a kind byte (1 index, 2 profile, 3 generation manifest), a zero reserved byte, a
+(currently 2), a kind byte (1 index, 2 profile, 3 generation manifest), a zero reserved byte, a
 little-endian u32 payload length and a little-endian CRC32. The CRC covers the
 first 12 header bytes followed by the Postcard payload. Schema field or enum
 ordering changes require a new format version. Checksums detect corruption;
@@ -276,7 +284,7 @@ Menu StatusIcon PowerManager KillSwitch ShowConnected AuthAgent StandardItems
 DBusService SerialManager DisconnectItems AutoConnect DiscvManager NMPANSupport
 StatusNotifierItem RecentConns Networking ExitItem GameControllerWakelock
 NMDUNSupport TransferService ConnectionNotifier
-Edifier
+Edifier Logitech AirPods AMS ANCS
 ```
 
 Existing GSettings are reused, including autoconnect entries stored as old BlueZ
@@ -435,6 +443,151 @@ and [Solaar](https://github.com/pwr-Solaar/Solaar). Unit tests use the captured 
 DPI, firmware and button replies to check parsing, getter restrictions and reply
 matching. Integration tests cover unavailable raw access, refresh, plugin state
 and reconnect without accessing a real mouse.
+
+## AirPods (experimental)
+
+The **AirPods** plugin independently implements the AirPods Accessory Protocol
+(AAP) over a Classic Bluetooth L2CAP control channel, PSM `0x1001`. Pair and
+connect normally through BlueZ; the applet opens controls when the device
+advertises SDP UUID `74ec2172-0bad-4d01-8f77-997b2be0722a`. This is separate from
+the iPhone AMS/ANCS BLE services and does not change audio profiles or routing.
+
+The device submenu shows reported left/right/case or headset battery levels,
+with charging status in tooltips. Disconnected or unknown components have no
+percentage; the case is excluded from the applet's headphone battery estimate.
+Known models get noise controls after reporting their current mode. The KDL
+catalogue enables Off/ANC/Transparency for Pro 1 and Max, and adds Adaptive for
+Pro 2, Pro 3 and AirPods 4 ANC. Unknown models use a battery-only profile.
+These are reference-based capability lists, not hardware compatibility claims.
+
+`backend="aap"` uses an SDP `match` with an optional `models` child listing the
+literal model IDs reported by AAP metadata. Model-specific descriptions take
+precedence over the generic description. See `profiles/airpods*.kdl`; new model
+IDs and choices can be supplied by updating the text catalogue. Transport and
+packet decoding remain in Rust. The built-in fallback supports battery only.
+Profile binary format 2 requires rebuilding/installing **both** the applet and
+`blueman-rs-profilec`; cached format-1 records are rejected and rebuilt from KDL.
+
+Initialization waits for the handshake ACK, allows a bounded grace period for
+an optional feature ACK, and requests pushed state. A missing battery report
+causes one notification-request retry after two seconds. I/O is nonblocking and
+cancellable, and operation deadlines bound failed setup and writes. A changed
+BlueZ owner, disconnect, blocked device, powered-off adapter or disabled plugin
+retires the session. A protocol failure exposes **Reconnect AirPods controls**
+without an automatic retry loop or changing the audio connection.
+
+Noise writes use the common profile encoder and require a fresh matching mode
+notification; an old cached mode cannot confirm a command. Some references warn
+that Adaptive changes may not echo a mode report; these will time out instead
+of claiming success. Ear-detection automation, rename, head tracking, encrypted
+BLE advertisement decoding and cross-device synchronization are not implemented.
+
+Protocol references only; no LibrePods source is copied or linked:
+[upstream AAP definitions](https://github.com/librepods-org/librepods/blob/main/docs/AAP%20Definitions.md),
+[upstream Linux implementation](https://github.com/librepods-org/librepods/tree/main/linux),
+and the local `librepods-rs` reference repository.
+The documented/Android notification request has four trailing `ff` bytes;
+upstream Linux uses five. This implementation uses the documented four-byte
+mask. Real hardware must verify that choice, timing and model behavior.
+
+Tests use Unix sequence-packet sockets, synthesized wire fixtures and compiled
+profiles. They cover handshake ordering, absent optional ACKs, state decoding,
+model selection, command confirmation/timeouts, malformed packets and read
+cancellation. No real Bluetooth connection or hardware validation was performed.
+
+## Apple Media Service
+
+Connection recovery is experimental. BLE activation requires a reachable phone;
+unlocking it may be necessary. Stable iPhone audio relay is not yet verified.
+Playback commands have simulated coverage; the live check verified subscriptions.
+
+The **AMS** plugin exposes each connected iPhone as an MPRIS player on the
+session bus, with its phone name and active media app as the identity. Xfce's
+PulseAudio panel menu (enable **Media Player Control**), other MPRIS clients, and
+media-key tools can control play/pause and previous/next tracks. Capabilities
+follow the commands reported by the phone; PlayPause falls back to separate
+Play/Pause commands when the phone does not provide a toggle command.
+
+Title, artist, album, duration, playback status, and reported volume update from
+AMS notifications without polling. Position is estimated from the phone's
+playback timestamps; significant corrections emit Seeked. Absolute seeking,
+Stop and opening URIs are unsupported. Repeat and shuffle use the phone's queue
+state and supported advance-mode commands. Absolute volume changes are adapted
+using volume up/down steps and reported levels; the result is limited to the
+phone's hardware steps. Missing feedback stops an adjustment with an error.
+The existing audio stream volume slider continues to control host output volume.
+Truncated metadata is marked with an ellipsis; full attribute reads are not implemented.
+
+Player names are `org.mpris.MediaPlayer2.blueman_rs_<adapter>_dev_<address>` and the
+object path is `/org/mpris/MediaPlayer2`. Phones use separate D-Bus connections
+and exports disappear when AMS is disabled, its session is replaced, or the phone
+disconnects. The device submenu shows read-only player/title rows and supported
+Like, Dislike, Bookmark, Skip forward and Skip backward buttons. AMS does not
+define skip intervals, so those buttons cannot provide timed MPRIS seeking.
+Activation and **Retry Apple Media Service** remain available when needed. No KDL
+profile is required for this protocol backend.
+
+AMS and ANCS share BLE activation. They can start from cached GATT services while
+Classic discovery is unresolved. Offline StartNotify success is insufficient:
+setup completes only when the required characteristics report Notifying=true.
+Activation briefly discovers LE devices and connects through the shared device
+coordinator. A second connection attempt opens LE after Classic profiles resolve.
+Concurrent plugins share each attempt. Recovery stops after three attempts;
+authorization errors leave Retry without repeated connection attempts. Discovery
+is released on success, failure, or cancellation, and audio links are not disconnected.
+A stopped subscription triggers a fresh session and activation.
+
+If characteristics are not cached yet, the device submenu offers **Activate Apple
+Media Service** or **Activate iPhone notifications** to discover the GATT service.
+
+Protocol: [Apple Media Service specification](https://developer.apple.com/library/archive/documentation/CoreBluetooth/Reference/AppleMediaService_Reference/Specification/Specification.html), [MPRIS interface](https://specifications.freedesktop.org/mpris/latest/Player_Interface.html).
+
+Isolated test (no real Bluetooth device needed):
+
+```sh
+dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --ams
+dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --mpris-multi
+```
+
+## Apple Notification Center Service
+
+The **ANCS** plugin mirrors iPhone notifications through the desktop notification
+service. It shows the title, subtitle, and message; the sending app identifier
+appears with the phone name. Modified events replace the same desktop notification,
+and removed events close it. Locally dismissed notifications stay dismissed for
+that ANCS session. Silent, pre-existing, and modified events suppress sound.
+Notification text is escaped for desktop markup and is not written to logs or disk.
+
+ANCS attaches to a paired or trusted device and uses the shared BLE activation
+path described above. iOS must authorize notification sharing. Setup or delivery failures expose **Retry iPhone
+notifications** in the device submenu. Disabling ANCS or disconnecting releases
+subscriptions, closes mirrored notifications, and clears session state.
+
+Attribute requests run one at a time with a five-second timeout. The runtime
+tracks up to 64 active notifications per phone, coalesces pending updates by ID,
+and bounds each response to 4 KiB. Titles/subtitles are requested up to 256 bytes
+and messages up to 2048 bytes. If the phone exposes only Notification Source,
+notifications show a generic message because details cannot be retrieved.
+Malformed responses or timeouts require Retry to reset the response stream.
+
+Phone notification actions and friendly app-name lookup are not implemented.
+There is no KDL profile requirement for this protocol backend.
+
+Protocol: [Apple ANCS specification](https://developer.apple.com/library/archive/documentation/CoreBluetooth/Reference/AppleNotificationCenterServiceSpecification/Specification/Specification.html).
+
+```sh
+dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --ancs
+```
+
+Additional BLE regression scenarios:
+
+```sh
+dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --ams --ancs
+dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --ams --ancs --ble-cancel
+dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --ams --ble-busy
+dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --ams --ble-unavailable
+dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --ancs --ble-no-cache
+```
 
 ## License
 

@@ -47,6 +47,9 @@ pub const PLUGINS: &[&str] = &[
     "ConnectionNotifier",
     "Edifier",
     "Logitech",
+    "AirPods",
+    "AMS",
+    "ANCS",
 ];
 thread_local! { static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) }; }
 
@@ -230,8 +233,8 @@ impl App {
         Ok(())
     }
 
-    fn launch(&self, program: &str) {
-        match std::process::Command::new(program).spawn() {
+    fn launch(&self, program: &str, args: &[&str]) {
+        match std::process::Command::new(program).args(args).spawn() {
             Ok(child) => {
                 glib::source::child_watch_add_local(glib::Pid(child.id() as i32), |_, _| {});
             }
@@ -420,7 +423,9 @@ impl App {
                     }
                     app.device_changed(path, &interface, &old, &changed);
                     app.extension_value(path, &interface, &changed);
-                    if interface != "org.bluez.GattCharacteristic1" || changed.contains_key("Flags")
+                    if interface != "org.bluez.GattCharacteristic1"
+                        || changed.contains_key("Flags")
+                        || changed.contains_key("Notifying")
                     {
                         app.update_extensions();
                     }
@@ -452,6 +457,7 @@ impl App {
                                     .entry(path)
                                     .or_default()
                                     .insert(interface, props);
+                                app.update_extensions();
                                 app.refresh();
                             }
                             Ok(())
@@ -626,6 +632,7 @@ pub fn run() -> Result<()> {
     app.export_agent()?;
     app.watch_tray();
     app.watch_bluez();
+    app.watch_ancs();
     app.watch_rfkill();
     app.watch_transfers()?;
     app.watch_settings();

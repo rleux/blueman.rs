@@ -19,6 +19,10 @@ bus = Gio.bus_get_sync(Gio.BusType.SESSION)
 loop = GLib.MainLoop()
 W830 = "--w830" in sys.argv
 PROFILE_RELOAD = "--profile-reload" in sys.argv
+ANCS = "--ancs" in sys.argv
+MPRIS_MULTI = "--mpris-multi" in sys.argv
+AMS = "--ams" in sys.argv or MPRIS_MULTI
+SEND_FILES_MENU = "--send-files-menu" in sys.argv
 LIFECYCLE = "--lifecycle" in sys.argv
 AUTOCONNECT_RETRY = "--autoconnect-retry" in sys.argv
 AUTOCONNECT = "--autoconnect" in sys.argv or AUTOCONNECT_RETRY
@@ -70,6 +74,15 @@ obex_registered = threading.Event()
 failures = []
 root = tempfile.TemporaryDirectory(prefix="blueman-rs-test-")
 root_path = pathlib.Path(root.name)
+if SEND_FILES_MENU:
+    sender_bin = root_path / "bin"
+    sender_bin.mkdir()
+    sender_args = root_path / "sender-args.json"
+    sender_stub = sender_bin / "blueman-sendto"
+    sender_stub.write_text("#!/usr/bin/python3\nimport json, pathlib, sys\n"
+        + f"pathlib.Path({str(sender_args)!r}).write_text(json.dumps(sys.argv[1:]))\n")
+    sender_stub.chmod(0o755)
+    os.environ["PATH"] = str(sender_bin) + os.pathsep + os.environ["PATH"]
 # Keep profile compilation/cache writes inside the test's private directory.
 profile_source = pathlib.Path(__file__).resolve().parent.parent / "profiles"
 profile_cache = root_path / "profile-cache"
@@ -93,7 +106,7 @@ shared = root_path / "shared"
 shared.mkdir()
 shutil.copy("/usr/share/glib-2.0/schemas/org.blueman.gschema.xml", root_path)
 extra_settings = ""
-if LIFECYCLE or AUTOCONNECT or CONNECTIONS:
+if LIFECYCLE or AUTOCONNECT or CONNECTIONS or SEND_FILES_MENU or AMS or ANCS:
     extra_settings = "[org.blueman.general]\nplugin-list=['!Edifier', '!Logitech', '!StatusIcon']\n"
 if LIFECYCLE:
     extra_settings += "[org.blueman.network]\nnap-enable=true\n"
@@ -127,7 +140,7 @@ objects = {
         "org.bluez.NetworkServer1": {}},
     DEVICE: {"org.bluez.Device1": {"Address": v("s", "01:23:45:67:89:AB"),
         "Alias": v("s", "Test mouse"), "Icon": v("s", "input-mouse"),
-        "Connected": v("b", True), "Trusted": v("b", True), "Class": v("u", 0x580), "Adapter": v("o", ADAPTER)},
+        "Connected": v("b", True), "Trusted": v("b", True), "Class": v("u", 0x580), "UUIDs": v("as", []), "Adapter": v("o", ADAPTER)},
         "org.bluez.Battery1": {"Percentage": v("y", 75)}},
     M650: {"org.bluez.Device1": {"Address": v("s", "01:23:45:67:89:AE"),
         "Alias": v("s", "Logi M650"), "Modalias": v("s", "usb:v046DpB02Ad0009"),
@@ -156,6 +169,70 @@ objects = {
         "Flags": v("as", ["read", "notify"]), "Value": v("ay", []), "Notifying": v("b", False)}},
     TX: {GATT: {"Service": v("o", SERVICE), "UUID": v("s", "48090002-1a48-11e9-ab14-d663bd873d93"), "Flags": v("as", ["write"])}}
 }
+
+
+if SEND_FILES_MENU:
+    SECOND_ADAPTER = "/org/bluez/hci1"
+    SECOND_PHONE = SECOND_ADAPTER + "/dev_01_23_45_67_89_B1"
+    objects[SECOND_ADAPTER] = {"org.bluez.Adapter1": {
+        "Address": v("s", "AA:BB:CC:DD:EE:00"), "Powered": v("b", True)}}
+    objects[SECOND_PHONE] = {"org.bluez.Device1": {
+        "Address": v("s", "01:23:45:67:89:B1"), "Alias": v("s", "File phone"),
+        "Icon": v("s", "phone"), "Connected": v("b", True), "Adapter": v("o", SECOND_ADAPTER),
+        "UUIDs": v("as", ["00001105-0000-1000-8000-00805F9B34FB"])}}
+
+ble_link = {"gatt": False, "classic": False, "connects": 0, "scan_owner": None, "scan_stops": 0, "connect_failure": False, "busy": 1 if "--ble-busy" in sys.argv else 0, "held": False}
+
+if AMS:
+    AMS_SERVICE = DEVICE + "/service1000"
+    AMS_REMOTE = AMS_SERVICE + "/char1001"
+    AMS_UPDATE = AMS_SERVICE + "/char1002"
+    ams_writes, ams_stops = [], []
+    ams_feedback = {"enabled": False, "volume": .4, "repeat": 0, "shuffle": 0}
+    ams_fail = {"notify": False, "hold": False, "held": False}
+    objects[DEVICE]["org.bluez.Device1"].update(ServicesResolved=v("b", False))
+    objects[AMS_SERVICE] = {"org.bluez.GattService1": {"Device": v("o", DEVICE), "UUID": v("s", "89d3502b-0f36-433a-8ef4-c502ad55f8dc")}}
+    for path, uuid in [(AMS_REMOTE, "9b3c81d8-57b1-4a8a-b8df-0e56f7ca51c2"), (AMS_UPDATE, "2f7cabce-808d-411f-9a0c-bb92ba96c102")]:
+        objects[path] = {GATT: {"Service": v("o", AMS_SERVICE), "UUID": v("s", uuid), "Flags": v("as", ["write", "notify"]), "Value": v("ay", []), "Notifying": v("b", False)}}
+
+
+if AMS:
+    ams_remotes = {AMS_REMOTE}
+    ams_updates = {AMS_UPDATE}
+    if MPRIS_MULTI:
+        OTHER_AMS_PHONE = ADAPTER + "/dev_01_23_45_67_89_B2"
+        OTHER_AMS_SERVICE = OTHER_AMS_PHONE + "/service1000"
+        OTHER_AMS_REMOTE = OTHER_AMS_SERVICE + "/char1001"
+        OTHER_AMS_UPDATE = OTHER_AMS_SERVICE + "/char1002"
+        objects[OTHER_AMS_PHONE] = {"org.bluez.Device1": {"Address":v("s","01:23:45:67:89:B2"),"Alias":v("s","Other phone"),"Connected":v("b",True),"Trusted":v("b",True),"Adapter":v("o",ADAPTER),"ServicesResolved":v("b",True)}}
+        objects[OTHER_AMS_SERVICE] = {"org.bluez.GattService1": {"Device":v("o",OTHER_AMS_PHONE),"UUID":v("s","89d3502b-0f36-433a-8ef4-c502ad55f8dc")}}
+        for path,template in [(OTHER_AMS_REMOTE,AMS_REMOTE),(OTHER_AMS_UPDATE,AMS_UPDATE)]:
+            objects[path] = {GATT:dict(objects[template][GATT],Service=v("o",OTHER_AMS_SERVICE))}
+        ams_remotes.add(OTHER_AMS_REMOTE)
+        ams_updates.add(OTHER_AMS_UPDATE)
+
+
+if ANCS:
+    ANCS_SERVICE = DEVICE + "/service2000"
+    ANCS_SOURCE = ANCS_SERVICE + "/char2001"
+    ANCS_DATA = ANCS_SERVICE + "/char2002"
+    ANCS_CONTROL = ANCS_SERVICE + "/char2003"
+    ancs = {"fail": True, "hold": False, "held": False, "drop": False, "bad": False, "requests": [], "subscriptions": [], "notify_hold": False, "notify_held": False}
+    objects[DEVICE]["org.bluez.Device1"].update(ServicesResolved=v("b", False), UUIDs=v("as", ["7905f431-b5ce-4e99-a40f-4b1e122d00d0"]))
+    objects[ANCS_SERVICE] = {"org.bluez.GattService1": {"Device": v("o", DEVICE), "UUID": v("s", "7905f431-b5ce-4e99-a40f-4b1e122d00d0")}}
+    for path, uuid, flags in [(ANCS_SOURCE, "9fbf120d-6301-42d9-8c58-25e699a21dbd", ["notify"]), (ANCS_DATA, "22eac6e9-24d6-4bb5-be44-b36ace7c7bfb", ["notify"]), (ANCS_CONTROL, "69d1d8f3-45e1-49a8-9821-9bbdfdaad9d9", ["write"])]:
+        objects[path] = {GATT: {"Service": v("o", ANCS_SERVICE), "UUID": v("s", uuid), "Flags": v("as", flags), "Value": v("ay", []), "Notifying": v("b", False)}}
+
+    def ancs_event(kind, uid, flags=0):
+        prop_set(None, None, ANCS_SOURCE, GATT, "Value", v("ay", [kind, flags, 6, 1] + list(uid.to_bytes(4, "little"))))
+
+    def ancs_reply(uid, title="Hello", message="Message <b>literal</b> 👋"):
+        data = bytes([0]) + uid.to_bytes(4, "little")
+        for attribute, text in [(0,"com.example.mail"),(1,title),(2,"Subtitle"),(3,message)]:
+            raw = text.encode()
+            data += bytes([attribute]) + len(raw).to_bytes(2,"little") + raw
+        for i in range(0, len(data), 2):
+            prop_set(None, None, ANCS_DATA, GATT, "Value", v("ay", list(data[i:i+2])))
 
 
 def edifier_notify(payload, head=0xBB):
@@ -197,6 +274,78 @@ def method(connection, sender, path, interface, member, parameters, invocation):
             return False
         GLib.timeout_add(800, complete)
         return
+    if ANCS and path in (ANCS_SOURCE, ANCS_DATA, ANCS_CONTROL) and interface == GATT:
+        if member == "StartNotify":
+            if not ble_link["gatt"]:
+                invocation.return_value(v("()", ()))
+                return
+            if ancs["fail"]:
+                invocation.return_dbus_error("org.bluez.Error.NotAuthorized", "Notification sharing denied")
+                return
+            ancs["subscriptions"].append(path)
+            prop_set(None, None, path, GATT, "Notifying", v("b", True))
+        elif member == "StopNotify":
+            prop_set(None, None, path, GATT, "Notifying", v("b", False))
+        elif member == "WriteValue":
+            data = bytes(args[0])
+            assert data[0] == 0 and data[5:] == bytes([0,1,0,1,2,0,1,3,0,8]), data
+            assert objects[ANCS_DATA][GATT]["Notifying"].unpack()
+            uid = int.from_bytes(data[1:5],"little")
+            ancs["requests"].append(uid)
+            if ancs["drop"]:
+                invocation.return_value(v("()", ()))
+                return
+            if ancs["hold"]:
+                ancs["held"] = True
+                def reply_later():
+                    ancs_reply(uid)
+                    return False
+                GLib.timeout_add(300, reply_later)
+            elif ancs["bad"]:
+                prop_set(None, None, ANCS_DATA, GATT, "Value", v("ay", [0] + list(uid.to_bytes(4,"little")) + [0,255,255]))
+            else:
+                ancs_reply(uid, title=f"Notice {uid}")
+        invocation.return_value(v("()", ()))
+        return
+    if (AMS or ANCS) and path == ADAPTER and member in ("SetDiscoveryFilter", "StartDiscovery", "StopDiscovery"):
+        if member == "SetDiscoveryFilter":
+            assert args[0] == {"Transport": "le"}, args
+        elif member == "StartDiscovery":
+            assert ble_link["scan_owner"] is None, "overlapping discovery lease"
+            ble_link["scan_owner"] = sender
+        else:
+            assert ble_link["scan_owner"] == sender, "discovery stopped by another client"
+            ble_link["scan_owner"] = None
+            ble_link["scan_stops"] += 1
+        invocation.return_value(v("()", ()))
+        return
+    if (AMS or ANCS) and member == "Connect" and path == DEVICE:
+        assert ble_link["scan_owner"] and ble_link["scan_owner"] != sender, "missing isolated LE discovery"
+        ble_link["connects"] += 1
+        if ble_link["connect_failure"]:
+            invocation.return_dbus_error("org.bluez.Error.Failed", "le-connection-abort-by-local")
+        elif ble_link["busy"]:
+            ble_link["busy"] -= 1
+            invocation.return_dbus_error("org.bluez.Error.InProgress", "already connecting")
+        else:
+            def finish_bearer():
+                if not ble_link["classic"] or "--ble-unavailable" in sys.argv:
+                    ble_link["classic"] = True
+                    prop_set(None,None,DEVICE,"org.bluez.Device1","ServicesResolved",v("b",True))
+                else:
+                    ble_link["gatt"] = True
+                    if "--ble-no-cache" in sys.argv:
+                        for child, interfaces in objects.items():
+                            if child.startswith(ANCS_SERVICE):
+                                bus.emit_signal(None,"/","org.freedesktop.DBus.ObjectManager","InterfacesAdded",v("(oa{sa{sv}})",(child,interfaces)))
+                invocation.return_value(v("()", ()))
+                return False
+            if "--ble-cancel" in sys.argv:
+                ble_link["held"] = True
+                GLib.timeout_add(1000, finish_bearer)
+            else:
+                finish_bearer()
+        return
     if member == "Disconnect":
         disconnected.append(path)
     if member == "Connect" and path == BLE:
@@ -224,6 +373,58 @@ def method(connection, sender, path, interface, member, parameters, invocation):
             GLib.timeout_add(1500, finish_disconnect)
             return
         prop_set(None, None, BLE, "org.bluez.Device1", "Connected", v("b", False))
+        invocation.return_value(v("()", ()))
+        return
+    if AMS and path in (ams_remotes | ams_updates) and interface == GATT:
+        if member == "StartNotify":
+            if path.startswith(DEVICE + "/") and not ble_link["gatt"]:
+                invocation.return_value(v("()", ()))
+                return
+            if ams_fail["hold"]:
+                ams_fail["hold"] = False
+                ams_fail["held"] = True
+                def finish_ams_notify():
+                    prop_set(None, None, path, GATT, "Notifying", v("b", True))
+                    invocation.return_value(v("()", ()))
+                    return False
+                GLib.timeout_add(400, finish_ams_notify)
+                return
+            if ams_fail["notify"]:
+                ams_fail["notify"] = False
+                invocation.return_dbus_error("org.bluez.Error.NotAuthorized", "test authorization failure")
+                return
+            prop_set(None, None, path, GATT, "Notifying", v("b", True))
+            if path in ams_remotes:
+                prop_set(None, None, path, GATT, "Value", v("ay", [0, 1, 3, 255]))
+        elif member == "StopNotify":
+            ams_stops.append(path)
+            prop_set(None, None, path, GATT, "Notifying", v("b", False))
+        elif member == "WriteValue":
+            if path.startswith(DEVICE + "/") and not ble_link["gatt"]:
+                invocation.return_dbus_error("org.bluez.Error.Failed", "Not connected")
+                return
+            ams_writes.append((path, bytes(args[0])))
+            assert args[1]["type"] == "request", args
+            if path in ams_updates:
+                assert objects[path][GATT]["Notifying"].unpack()
+                prop_set(None, None, path, GATT, "Value", v("ay", [2, 2, 0] + list(b"Test track" if path == AMS_UPDATE else b"Other track")))
+            elif path == AMS_REMOTE and ams_feedback["enabled"]:
+                command = args[0][0]
+                if command in (5, 6, 7, 8):
+                    if command in (5, 6):
+                        key = "volume"
+                        ams_feedback[key] = round(max(0, min(1, ams_feedback[key] + (.1 if command == 5 else -.1))), 2)
+                        entity, attr = 0, 2
+                    else:
+                        key = "repeat" if command == 7 else "shuffle"
+                        # Deliberately cycle in a different order from the numeric enum.
+                        ams_feedback[key] = (ams_feedback[key] + 2) % 3
+                        entity, attr = 1, 3 if command == 7 else 2
+                    text = str(ams_feedback[key]).encode()
+                    def feedback():
+                        prop_set(None,None,AMS_UPDATE,GATT,"Value",v("ay",[entity,attr,0]+list(text)))
+                        return False
+                    GLib.timeout_add(40, feedback)
         invocation.return_value(v("()", ()))
         return
     if interface == GATT:
@@ -314,7 +515,7 @@ def method(connection, sender, path, interface, member, parameters, invocation):
             if response is not None and not edifier["drop_reply"]: edifier_notify(response)
         result = v("()", ())
     elif member == "GetManagedObjects":
-        result = v("(a{oa{sa{sv}}})", ({path: interfaces for path, interfaces in objects.items() if path.startswith("/org/bluez/hci")},))
+        result = v("(a{oa{sa{sv}}})", ({path: interfaces for path, interfaces in objects.items() if path.startswith("/org/bluez/hci") and not ("--ble-no-cache" in sys.argv and not ble_link["gatt"] and path.startswith(ANCS_SERVICE))},))
     elif member == "RegisterAgent":
         (obex_agent if "obex" in interface else agent)[:] = [sender, args[0]]
         (obex_registered if "obex" in interface else registered).set()
@@ -327,6 +528,13 @@ def method(connection, sender, path, interface, member, parameters, invocation):
             notification_id = notification_ids["next"]
             notification_ids["next"] += 1
         notifications[notification_id] = args
+        if ANCS and ancs["notify_hold"]:
+            ancs["notify_held"] = True
+            def delayed_notify():
+                invocation.return_value(v("(u)", (notification_id,)))
+                return False
+            GLib.timeout_add(300, delayed_notify)
+            return
         result = v("(u)", (notification_id,))
     elif member == "CloseNotification":
         notifications.pop(args[0], None)
@@ -386,6 +594,8 @@ register(NM_PATH + "/Settings", NM + ".Settings", m("ListConnections", outputs=[
 for path, interfaces in objects.items():
     for interface, props in interfaces.items():
         body = "".join(f'<property name="{name}" type="{value.get_type_string()}" access="readwrite"/>' for name, value in props.items())
+        if (AMS or ANCS) and interface == "org.bluez.Adapter1":
+            body += m("SetDiscoveryFilter", ["a{sv}"]) + m("StartDiscovery") + m("StopDiscovery")
         if interface == "org.bluez.Device1":
             body += m("Connect") + m("Disconnect") + m("ConnectProfile", ["s"]) + m("DisconnectProfile", ["s"])
         if interface == GATT:
@@ -409,12 +619,458 @@ def worker():
     try:
         snapshot = subprocess.run([sys.argv[1], "--inspect"], capture_output=True, text=True, timeout=10)
         assert snapshot.returncode == 0, snapshot.stderr
-        assert "Adapters: 1" in snapshot.stdout
+        assert f"Adapters: {2 if SEND_FILES_MENU else 1}" in snapshot.stdout
         assert not profile_cache.exists(), "--inspect wrote profile cache"
         process = subprocess.Popen([sys.argv[1]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         assert registered.wait(10), "pairing agent was not registered"
         assert (profile_cache / "current" / "index.bin").is_file(), "daemon did not compile profile database"
         assert obex_registered.wait(5), "OBEX agent was not registered"
+        if "--ble-no-cache" in sys.argv:
+            ancs["fail"] = False
+            def pending_menu():
+                return next((r for r in call(NAME,PATH,NAME,"GetMenu")[0] if any(c.get("text") == "Activate iPhone notifications" for c in r.get("submenu",[]))),None)
+            wait(pending_menu,"uncached device has no activation action")
+            row = pending_menu()
+            index = next(i for i,c in enumerate(row["submenu"]) if c.get("text") == "Activate iPhone notifications")
+            call(NAME,PATH,NAME,"ActivateMenuItem","(ai)",([row["id"],index],))
+            wait(lambda: all(objects[path][GATT]["Notifying"].unpack() for path in (ANCS_SOURCE,ANCS_DATA)),"explicit activation did not discover GATT services",timeout=10)
+            assert ble_link["connects"] == 2, "uncached activation did not establish the second bearer"
+            ancs_event(0,99)
+            wait(lambda: any(n[3] == "Notice 99" for n in notifications.values()),"uncached activation did not deliver notifications")
+            assert ble_link["scan_owner"] is None
+            print("BLE PASS: explicit activation discovers uncached GATT services and delivers notifications")
+            return
+        if "--ble-cancel" in sys.argv:
+            wait(lambda: ble_link["held"], "shared BLE connection did not start")
+            assert ble_link["connects"] == 1, "AMS and ANCS did not share the pending connection"
+            call(NAME,PATH,NAME,"SetPluginConfig","(sb)",("AMS",False))
+            call(NAME,PATH,NAME,"SetPluginConfig","(sb)",("ANCS",False))
+            wait(lambda: ble_link["scan_owner"] is None, "disabling clients leaked BLE discovery")
+            time.sleep(1.2)
+            assert ble_link["connects"] == 1, "cancelled activation sent another Connect"
+            assert not disconnected, "cancellation disconnected an audio link"
+            print("BLE PASS: shared connection cancellation and discovery cleanup")
+            return
+        if "--ble-unavailable" in sys.argv:
+            def unavailable():
+                return any(c.get("text") in ("Retry Apple Media Service","Retry iPhone notifications") for r in call(NAME,PATH,NAME,"GetMenu")[0] for c in r.get("submenu",[]))
+            wait(unavailable,"unavailable LE bearer did not expose Retry",timeout=10)
+            attempts = ble_link["connects"]
+            time.sleep(1)
+            assert attempts == 3 and ble_link["connects"] == attempts, "BLE retry limit was not respected"
+            assert ble_link["scan_owner"] is None, "failed BLE activation leaked discovery"
+            print("BLE PASS: bounded retries when Classic works but LE never becomes ready")
+            return
+        if MPRIS_MULTI:
+            path = "/org/mpris/MediaPlayer2"
+            interface = "org.mpris.MediaPlayer2.Player"
+            first = "org.mpris.MediaPlayer2.blueman_rs_hci0_dev_01_23_45_67_89_AB"
+            second = "org.mpris.MediaPlayer2.blueman_rs_hci0_dev_01_23_45_67_89_B2"
+            def exists(name):
+                return call("org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","NameHasOwner","(s)",(name,))[0]
+            def props(name):
+                if not exists(name): return {}
+                return call(name,path,"org.freedesktop.DBus.Properties","GetAll","(s)",(interface,))[0]
+            wait(lambda: props(first).get("Metadata",{}).get("xesam:title") == "Test track" and props(second).get("Metadata",{}).get("xesam:title") == "Other track", "per-phone MPRIS metadata mixed or missing")
+            owner1 = call("org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","GetNameOwner","(s)",(first,))[0]
+            owner2 = call("org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","GetNameOwner","(s)",(second,))[0]
+            assert owner1 != owner2, "MPRIS phones share a connection/object path"
+            before = len(ams_writes)
+            call(first,path,interface,"Play")
+            call(second,path,interface,"Next")
+            assert ams_writes[before:] == [(AMS_REMOTE,bytes([0])),(OTHER_AMS_REMOTE,bytes([3]))], ams_writes[before:]
+            prop_set(None,None,DEVICE,"org.bluez.Device1","Connected",v("b",False))
+            wait(lambda: not exists(first),"disconnected phone remained exported")
+            assert exists(second), "disconnecting one phone removed the other MPRIS player"
+            assert call("org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","GetNameOwner","(s)",(second,))[0] == owner2
+            call(NAME,PATH,NAME,"SetPluginConfig","(sb)",("AMS",False))
+            wait(lambda: not exists(second),"AMS disable left second player")
+            print("MPRIS PASS: separate phones have isolated owners, metadata, commands and lifetimes")
+            return
+        if ANCS:
+            phone_name = objects[DEVICE]["org.bluez.Device1"]["Alias"].unpack()
+            def children():
+                return next((r.get("submenu", []) for r in call(NAME, PATH, NAME, "GetMenu")[0] if r.get("text") == phone_name), [])
+            def retry_visible():
+                return any(r.get("text") == "Retry iPhone notifications" for r in children())
+            def retry():
+                row = next(r for r in call(NAME, PATH, NAME, "GetMenu")[0] if r.get("text") == phone_name)
+                index = next(i for i,r in enumerate(row["submenu"]) if r.get("text") == "Retry iPhone notifications")
+                call(NAME, PATH, NAME, "ActivateMenuItem", "(ai)", ([row["id"],index],))
+            def mirrored():
+                return {i:n for i,n in notifications.items() if n[0].endswith("com.example.mail")}
+            def ready():
+                return all(objects[p][GATT]["Notifying"].unpack() for p in (ANCS_SOURCE,ANCS_DATA)) and not retry_visible()
+            def disconnect():
+                prop_set(None,None,DEVICE,"org.bluez.Device1","Connected",v("b",False))
+                wait(lambda: not mirrored(), "disconnect left mirrored notifications")
+                wait(lambda: not objects[ANCS_SOURCE][GATT]["Notifying"].unpack(), "disconnect leaked Source subscription")
+                assert not objects[ANCS_DATA][GATT]["Notifying"].unpack()
+            wait(retry_visible,"ANCS permission error has no retry")
+            assert ble_link["connects"] == 2, "Classic resolution was mistaken for GATT readiness"
+            assert ble_link["scan_owner"] is None, "discovery leaked after authorization failure"
+            assert not ancs["requests"]
+            ancs["fail"] = False
+            retry()
+            wait(ready,"ANCS subscription setup failed")
+            assert ancs["subscriptions"][:2] == [ANCS_DATA,ANCS_SOURCE], "Source subscribed before Data"
+            ancs_event(0,42)
+            wait(lambda: len(mirrored()) == 1,"notification was not mirrored")
+            notification_id = next(iter(mirrored()))
+            n = mirrored()[notification_id]
+            assert n[3] == "Notice 42" and n[4] == "Subtitle\nMessage &lt;b&gt;literal&lt;/b&gt; 👋", n
+            assert n[5] == [], "unexpected notification actions"
+            before = sum(member == "Notify" and args[0].endswith("com.example.mail") for member,args in calls)
+            ancs_event(1,42)
+            wait(lambda: sum(member == "Notify" and args[0].endswith("com.example.mail") for member,args in calls) > before,"modified event not delivered")
+            assert list(mirrored()) == [notification_id]
+            assert mirrored()[notification_id][1] == notification_id
+            assert mirrored()[notification_id][6]["suppress-sound"]
+            notifications.pop(notification_id)
+            bus.emit_signal(None,"/org/freedesktop/Notifications","org.freedesktop.Notifications","NotificationClosed",v("(uu)",(notification_id,2)))
+            time.sleep(.1)
+            before = len(ancs["requests"])
+            ancs_event(1,42)
+            time.sleep(.2)
+            assert not mirrored() and len(ancs["requests"]) == before, "dismissed notification reappeared"
+            ancs_event(0,43,flags=4)
+            wait(lambda: len(mirrored()) == 1,"pre-existing notification missing")
+            assert next(iter(mirrored().values()))[6]["suppress-sound"]
+            ancs_event(2,43)
+            wait(lambda: not mirrored(),"removed event did not close notification")
+            # Removed while an attribute request is in flight: never display stale contents.
+            ancs["hold"] = True
+            ancs_event(0,44)
+            wait(lambda: ancs["held"],"attribute request was not held")
+            ancs_event(2,44)
+            time.sleep(.5)
+            assert not mirrored(),"late attribute reply displayed a removed notification"
+            ancs["hold"] = False
+            # Removed while Notify is in flight: close the returned desktop ID.
+            ancs["notify_hold"] = True
+            ancs_event(0,45)
+            wait(lambda: ancs["notify_held"],"Notify was not held")
+            ancs_event(2,45)
+            wait(lambda: not mirrored(),"late Notify reply resurrected removed notification")
+            ancs["notify_hold"] = False
+            before = ble_link["connects"]
+            ble_link["gatt"] = False
+            prop_set(None,None,ANCS_DATA,GATT,"Notifying",v("b",False))
+            wait(lambda: ready() and ble_link["connects"] > before,"ANCS did not recover a lost LE bearer")
+            ancs["bad"] = True
+            ancs_event(0,46)
+            wait(retry_visible,"malformed attributes did not stop the request stream")
+            ancs["bad"] = False
+            retry()
+            wait(ready,"retry after malformed response failed")
+            ancs_event(0,47)
+            wait(lambda: len(mirrored()) == 1,"notification after retry missing")
+            call(NAME,PATH,NAME,"SetPluginConfig","(sb)",("ANCS",False))
+            wait(lambda: not mirrored(),"plugin disable left notifications")
+            wait(lambda: not objects[ANCS_SOURCE][GATT]["Notifying"].unpack(),"plugin disable leaked subscription")
+            call(NAME,PATH,NAME,"SetPluginConfig","(sb)",("ANCS",True))
+            wait(ready,"plugin re-enable failed")
+            ancs_event(0,48)
+            wait(lambda: len(mirrored()) == 1,"new session did not accept notifications")
+            disconnect()
+            prop_set(None,None,DEVICE,"org.bluez.Device1","Connected",v("b",True))
+            wait(ready,"reconnect did not restore ANCS")
+            # A timeout poisons this response stream until an explicit retry.
+            ancs["drop"] = True
+            ancs_event(0,49)
+            wait(lambda: 49 in ancs["requests"],"stalled request did not start")
+            ancs_event(0,50)
+            wait(retry_visible,"attribute timeout has no retry",timeout=8)
+            assert 50 not in ancs["requests"], "new request sent after a timeout desynchronized the stream"
+            ancs["drop"] = False
+            retry()
+            wait(ready,"retry after timeout failed")
+            # A stalled query must also be cancelled promptly by disconnect.
+            ancs["drop"] = True
+            ancs_event(0,51)
+            wait(lambda: 51 in ancs["requests"],"second stalled request did not start")
+            disconnect()
+            ancs["drop"] = False
+            # Notification Source is mandatory; details characteristics are optional.
+            prop_set(None,None,ANCS_CONTROL,GATT,"Flags",v("as",["read"]))
+            prop_set(None,None,DEVICE,"org.bluez.Device1","Connected",v("b",True))
+            wait(lambda: objects[ANCS_SOURCE][GATT]["Notifying"].unpack(),"source-only ANCS failed")
+            before = len(ancs["requests"])
+            ancs_event(0,52)
+            wait(lambda: any(n[3] == "iPhone notification" for n in notifications.values()),"source-only event did not produce a notification")
+            assert len(ancs["requests"]) == before
+            assert not disconnected, "BLE activation disconnected an audio link"
+            assert ble_link["scan_owner"] is None, "discovery leaked after ANCS recovery"
+            print("ANCS PASS: authorization retry, fragmented content, escaped markup, replacement, dismissal, removal races, malformed response, disable/reconnect and query cancellation")
+            return
+        if AMS:
+            phone_name = objects[DEVICE]["org.bluez.Device1"]["Alias"].unpack()
+            mpris_name = "org.mpris.MediaPlayer2.blueman_rs_hci0_dev_01_23_45_67_89_AB"
+            mpris_path = "/org/mpris/MediaPlayer2"
+            mpris_player = "org.mpris.MediaPlayer2.Player"
+            property_changes = []
+            seeked = []
+            seek_subscription = bus.signal_subscribe(mpris_name,mpris_player,"Seeked",mpris_path,None,Gio.DBusSignalFlags.NONE,
+                lambda *args: seeked.append(args[-1].unpack()[0]))
+            subscription = bus.signal_subscribe(mpris_name, "org.freedesktop.DBus.Properties", "PropertiesChanged", mpris_path, None, Gio.DBusSignalFlags.NONE,
+                lambda *args: property_changes.append(args[-1].unpack()))
+            def exists():
+                return call("org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","NameHasOwner","(s)",(mpris_name,))[0]
+            def props():
+                if not exists(): return {}
+                try:
+                    return call(mpris_name,mpris_path,"org.freedesktop.DBus.Properties","GetAll","(s)",(mpris_player,))[0]
+                except GLib.Error: return {}
+            def root_props():
+                return call(mpris_name,mpris_path,"org.freedesktop.DBus.Properties","GetAll","(s)",("org.mpris.MediaPlayer2",))[0]
+            def command(method):
+                return call(mpris_name,mpris_path,mpris_player,method)
+            def children():
+                return next((r.get("submenu", []) for r in call(NAME, PATH, NAME, "GetMenu")[0] if r.get("text") == phone_name), [])
+            def has(label):
+                return any(r.get("text") == label for r in children())
+            def retry():
+                row = next(r for r in call(NAME, PATH, NAME, "GetMenu")[0] if r.get("text") == phone_name)
+                index = next(i for i,r in enumerate(row["submenu"]) if r.get("text") == "Retry Apple Media Service")
+                call(NAME,PATH,NAME,"ActivateMenuItem","(ai)",([row["id"],index],))
+            wait(lambda: props().get("Metadata",{}).get("xesam:title") == "Test track", "MPRIS player or metadata missing")
+            assert root_props()["Identity"] == phone_name
+            assert not root_props()["CanRaise"] and not root_props()["CanQuit"]
+            assert not any(r.get("text") in ("Play","Pause","Next track","Volume down") for r in children()), "duplicate MPRIS controls remained"
+            assert props()["CanPlay"] and props()["CanPause"] and props()["CanGoNext"]
+            assert not props()["CanGoPrevious"] and not props()["CanSeek"]
+            assert ble_link["connects"] == (3 if "--ble-busy" in sys.argv else 2)
+            assert ble_link["scan_owner"] is None
+            assert (AMS_UPDATE, bytes([2,0,1,2,3])) in ams_writes
+            prop_set(None,None,AMS_UPDATE,GATT,"Value",v("ay",[2,0,0]+list(b"Artist")))
+            prop_set(None,None,AMS_UPDATE,GATT,"Value",v("ay",[2,3,0]+list(b"120.5")))
+            prop_set(None,None,AMS_UPDATE,GATT,"Value",v("ay",[0,1,0]+list(b"1,1,12.5")))
+            prop_set(None,None,AMS_UPDATE,GATT,"Value",v("ay",[0,2,0]+list(b"0.42")))
+            prop_set(None,None,AMS_UPDATE,GATT,"Value",v("ay",[0,0,0]+list(b"Music")))
+            wait(lambda: props().get("PlaybackStatus") == "Playing" and props().get("Volume") == .42, "MPRIS state/volume did not update")
+            wait(lambda: root_props()["Identity"] == phone_name + " • Music", "MPRIS identity omitted active player")
+            assert props()["Metadata"]["xesam:artist"] == ["Artist"]
+            assert props()["Metadata"]["mpris:length"] == 120500000
+            assert props()["Position"] >= 12500000
+            assert props()["Metadata"]["mpris:trackid"].startswith("/org/blueman_rs/track/")
+            prop_set(None,None,AMS_UPDATE,GATT,"Value",v("ay",[0,1,0]+list(b"1,1,30")))
+            wait(lambda: 30000000 in seeked, "phone position correction did not emit Seeked")
+            command("PlayPause")
+            wait(lambda: (AMS_REMOTE,bytes([1])) in ams_writes,"PlayPause did not fall back to Pause")
+            prop_set(None,None,AMS_UPDATE,GATT,"Value",v("ay",[0,1,0]+list(b"0,1,12.5")))
+            wait(lambda: props().get("PlaybackStatus") == "Paused", "paused status missing")
+            command("PlayPause")
+            wait(lambda: (AMS_REMOTE,bytes([0])) in ams_writes,"PlayPause did not fall back to Play")
+            command("Next")
+            wait(lambda: (AMS_REMOTE,bytes([3])) in ams_writes,"Next sent wrong command")
+            before = len(ams_writes)
+            for method,signature,args in [("Seek","(x)",(1000000,)),("OpenUri","(s)",("file:///tmp/test",)),("Stop",None,())]:
+                try:
+                    call(mpris_name,mpris_path,mpris_player,method,signature,args)
+                    raise AssertionError("unsupported MPRIS method accepted: " + method)
+                except GLib.Error as error:
+                    assert "NotSupported" in str(error), error
+            try:
+                call(mpris_name,mpris_path,"org.freedesktop.DBus.Properties","Set","(ssv)",(mpris_player,"Volume",v("d",.9)))
+                raise AssertionError("absolute volume setter accepted")
+            except GLib.Error: pass
+            assert len(ams_writes) == before, "unsupported MPRIS request sent a phone command"
+            def set_player(name, signature, value):
+                return call(mpris_name,mpris_path,"org.freedesktop.DBus.Properties","Set","(ssv)",(mpris_player,name,v(signature,value)))
+            def update(entity, attr, text):
+                prop_set(None,None,AMS_UPDATE,GATT,"Value",v("ay",[entity,attr,0]+list(str(text).encode())))
+            def activate(label):
+                row = next(r for r in call(NAME,PATH,NAME,"GetMenu")[0] if r.get("text") == phone_name)
+                index = next(i for i,r in enumerate(row["submenu"]) if r.get("text") == label)
+                call(NAME,PATH,NAME,"ActivateMenuItem","(ai)",([row["id"],index],))
+            prop_set(None,None,AMS_REMOTE,GATT,"Value",v("ay",list(range(14))))
+            update(1,2,0)
+            update(1,3,0)
+            update(0,2,.4)
+            wait(lambda: has("Like track") and has("Player: Music") and props().get("Volume") == .4, "AMS extras missing")
+            rows = children()
+            assert all(not r["sensitive"] for r in rows if r.get("text", "").startswith(("Player:","Title:"))), rows
+            for label, code in [("Like track",11),("Dislike track",12),("Bookmark track",13),("Skip forward",9),("Skip backward",10)]:
+                before = len(ams_writes)
+                activate(label)
+                wait(lambda: len(ams_writes) > before, "extra button did not send command: " + label)
+                assert ams_writes[before:] == [(AMS_REMOTE,bytes([code]))], ams_writes[before:]
+                wait(lambda: next(r for r in children() if r.get("text") == label)["sensitive"], "AMS button stayed busy")
+            ams_feedback["enabled"] = True
+            before = len(ams_writes)
+            set_player("LoopStatus","s","Track")
+            wait(lambda: props().get("LoopStatus") == "Track", "repeat did not follow observed cycle")
+            assert ams_writes[before:] == [(AMS_REMOTE,b"\x07")]*2, ams_writes[before:]
+            wait(lambda: next(r for r in children() if r.get("text") == "Like track")["sensitive"], "repeat stayed busy")
+            set_player("Shuffle","b",True)
+            wait(lambda: props().get("Shuffle") is True, "shuffle not enabled")
+            wait(lambda: next(r for r in children() if r.get("text") == "Like track")["sensitive"], "shuffle stayed busy")
+            set_player("Shuffle","b",False)
+            wait(lambda: props().get("Shuffle") is False, "shuffle not disabled")
+            wait(lambda: next(r for r in children() if r.get("text") == "Like track")["sensitive"], "shuffle stayed busy")
+            before = len(ams_writes)
+            set_player("Volume","d",.65)
+            wait(lambda: props()["Volume"] != .4, "volume adaptation did not start")
+            wait(lambda: next(r for r in children() if r.get("text") == "Like track")["sensitive"], "volume stayed busy")
+            assert abs(props()["Volume"] - .65) <= .051, props()
+            assert len(ams_writes) - before <= 4, ams_writes[before:]
+            set_player("Volume","d",.24)
+            wait(lambda: props()["Volume"] < .3, "volume down did not reach target step")
+            wait(lambda: next(r for r in children() if r.get("text") == "Like track")["sensitive"], "volume down stayed busy")
+            assert abs(props()["Volume"] - .24) <= .051
+            # Invalid targets must never reach the phone.
+            before = len(ams_writes)
+            for name,signature,value in [("Volume","d",float("nan")),("LoopStatus","s","invalid")]:
+                try:
+                    set_player(name,signature,value)
+                    raise AssertionError("invalid property accepted")
+                except GLib.Error: pass
+            assert len(ams_writes) == before
+            # A player that ignores commands must stop after one write, retaining actual state.
+            ams_feedback["enabled"] = False
+            before = len(ams_writes)
+            old = props()["Volume"]
+            set_player("Volume","d",.9)
+            wait(lambda: has("Retry Apple Media Service"), "missing feedback did not finish with an error")
+            assert props()["Volume"] == old and len(ams_writes) == before + 1
+            # Successful commands clear the adjustment error without reconnecting.
+            command("Next")
+            wait(lambda: not has("Retry Apple Media Service"), "AMS error was not cleared")
+            before = len(ams_writes)
+            set_player("Volume","d",.9)
+            wait(lambda: len(ams_writes) > before, "cancellation test did not start adjustment")
+            update(0,0,"Different app")
+            wait(lambda: has("Retry Apple Media Service"), "app switch did not cancel adjustment")
+            assert len(ams_writes) == before + 1
+            command("Next")
+            wait(lambda: not has("Retry Apple Media Service"), "app switch error was not cleared")
+            prop_set(None,None,AMS_REMOTE,GATT,"Value",v("ay",[6]))
+            wait(lambda: not props().get("CanPlay",True) and not props().get("CanGoNext",True),"MPRIS capabilities did not follow supported commands")
+            prop_set(None,None,AMS_UPDATE,GATT,"Value",v("ay",[2,2,1]+list(b"Short")))
+            wait(lambda: props().get("Metadata",{}).get("xesam:title") == "Short…", "truncated MPRIS metadata not marked")
+            assert any(interface == mpris_player and "Metadata" in changed for interface,changed,_ in property_changes), "MPRIS did not emit metadata changes"
+            assert all("Position" not in changed for _,changed,_ in property_changes), "MPRIS emitted PropertiesChanged for Position"
+            old_owner = call("org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","GetNameOwner","(s)",(mpris_name,))[0]
+            before = len(ams_writes)
+            set_player("Volume","d",0.0)
+            wait(lambda: len(ams_writes) > before, "disable test did not start adjustment")
+            call(NAME,PATH,NAME,"SetPluginConfig","(sb)",("AMS",False))
+            wait(lambda: not exists() and len(ams_stops)==2,"plugin disable did not unpublish MPRIS and release subscriptions")
+            before = len(ams_writes)
+            try:
+                call(old_owner,mpris_path,mpris_player,"Play")
+                raise AssertionError("retired MPRIS connection accepted a command")
+            except GLib.Error: pass
+            assert len(ams_writes) == before
+            ams_fail["notify"] = True
+            call(NAME,PATH,NAME,"SetPluginConfig","(sb)",("AMS",True))
+            wait(lambda: has("Retry Apple Media Service"),"authorization failure has no retry")
+            assert not exists(), "MPRIS was exported before subscription setup completed"
+            retry()
+            wait(exists,"retry did not export MPRIS")
+            assert call("org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","GetNameOwner","(s)",(mpris_name,))[0] != old_owner
+            prop_set(None,None,DEVICE,"org.bluez.Device1","Connected",v("b",False))
+            wait(lambda: not exists() and len(ams_stops)==4,"disconnect left MPRIS player")
+            prop_set(None,None,DEVICE,"org.bluez.Device1","Connected",v("b",True))
+            wait(exists,"reconnect did not restore MPRIS")
+            # Retire an in-flight subscription before setting up the replacement session.
+            call(NAME,PATH,NAME,"SetPluginConfig","(sb)",("AMS",False))
+            wait(lambda: len(ams_stops)==6,"cleanup before race failed")
+            ams_fail["hold"] = True
+            call(NAME,PATH,NAME,"SetPluginConfig","(sb)",("AMS",True))
+            wait(lambda: ams_fail["held"],"StartNotify was not held")
+            call(NAME,PATH,NAME,"SetPluginConfig","(sb)",("AMS",False))
+            call(NAME,PATH,NAME,"SetPluginConfig","(sb)",("AMS",True))
+            wait(lambda: len(ams_stops)==7 and exists(),"in-flight subscription leaked or stopped replacement")
+            prop_set(None,None,AMS_REMOTE,GATT,"Flags",v("as",["read"]))
+            wait(lambda: props().get("CanControl") is False and props().get("Metadata",{}).get("xesam:title")=="Test track","metadata-only MPRIS player failed")
+            call(NAME,PATH,NAME,"SetPluginConfig","(sb)",("AMS",False))
+            wait(lambda: not exists(),"metadata-only player did not unpublish")
+            ble_link["gatt"] = False
+            ble_link["connect_failure"] = True
+            call(NAME,PATH,NAME,"SetPluginConfig","(sb)",("AMS",True))
+            wait(lambda: has("Retry Apple Media Service"),"connection failure has no retry")
+            assert ble_link["scan_owner"] is None
+            attempts = ble_link["connects"]
+            time.sleep(.5)
+            assert ble_link["connects"] == attempts,"connection failure caused retry loop"
+            ble_link["connect_failure"] = False
+            retry()
+            wait(exists,"manual retry did not reconnect GATT and export player")
+            before = ble_link["connects"]
+            ble_link["gatt"] = False
+            prop_set(None,None,AMS_UPDATE,GATT,"Notifying",v("b",False))
+            wait(lambda: exists() and props().get("Metadata",{}).get("xesam:title")=="Test track" and ble_link["connects"]>before,"lost LE bearer did not restore MPRIS")
+            assert not disconnected
+            bus.signal_unsubscribe(subscription)
+            bus.signal_unsubscribe(seek_subscription)
+            process.terminate()
+            _, stderr = process.communicate(timeout=5)
+            process = None
+            assert stderr.splitlines() == [
+                "blueman-rs: AMS player did not report a changed state",
+                "blueman-rs: AMS player changed during adjustment",
+                "blueman-rs: AMS connection was closed",
+            ], stderr
+            print("AMS/MPRIS PASS: player discovery, commands, metadata/types/signals, capabilities, extra buttons, repeat/shuffle/volume feedback, unsupported requests, adjustment cancellation, disable/reconnect, stale owners and BLE recovery")
+            return
+        if SEND_FILES_MENU:
+            import json
+            send_label = "Send _Files…"
+            def menu():
+                return call(NAME, PATH, NAME, "GetMenu")[0]
+            def device(name):
+                return next((row for row in menu() if row.get("text") == name), None)
+            def sends(name):
+                row = device(name)
+                return [child for child in row.get("submenu", []) if child.get("text") == send_label] if row else []
+            def send(name):
+                row = device(name)
+                index = next(i for i, child in enumerate(row["submenu"]) if child.get("text") == send_label)
+                call(NAME, PATH, NAME, "ActivateMenuItem", "(ai)", ([row["id"], index],))
+            def captured(expected):
+                if not sender_args.exists():
+                    return False
+                try:
+                    return json.loads(sender_args.read_text()) == expected
+                except json.JSONDecodeError:
+                    return False
+            assert not any("Send" in row.get("text", "") for row in menu()), "global send-files action remained"
+            assert not sends("Test mouse"), "device without OPP advertised file sending"
+            assert not sends("Logi M650"), "HID++ device advertised file sending"
+            prop_set(None, None, DEVICE, "org.bluez.Device1", "UUIDs", v("as", ["00001106-0000-1000-8000-00805f9b34fb"]))
+            assert not sends("Test mouse"), "FTP-only device advertised Object Push"
+            prop_set(None, None, DEVICE, "org.bluez.Device1", "UUIDs", v("as", ["00001105-0000-1000-8000-00805F9B34FB"]))
+            wait(lambda: sends("Test mouse"), "OPP device did not gain send-files submenu action")
+            assert [child.get("text") for child in device("Test mouse")["submenu"]] == [send_label, "Disconnect"]
+            send("Test mouse")
+            wait(lambda: captured(["--device", "01:23:45:67:89:AB", "--source", "AA:BB:CC:DD:EE:FF"]), "sender did not receive selected device and adapter")
+            sender_args.unlink()
+            send("File phone")
+            wait(lambda: captured(["--device", "01:23:45:67:89:B1", "--source", "AA:BB:CC:DD:EE:00"]), "sender used the wrong adapter")
+            sender_args.unlink()
+            prop_set(None, None, SECOND_ADAPTER, "org.bluez.Adapter1", "Powered", v("b", False))
+            wait(lambda: sends("File phone") and not sends("File phone")[0]["sensitive"], "send-files stayed enabled on an unpowered target adapter")
+            assert sends("Test mouse")[0]["sensitive"], "an unrelated powered-off adapter disabled file sending"
+            try:
+                send("File phone")
+                raise AssertionError("disabled send-files action was accepted")
+            except GLib.Error:
+                pass
+            assert not sender_args.exists()
+            call(NAME, PATH, NAME, "SetPluginConfig", "(sb)", ("DisconnectItems", False))
+            assert [child.get("text") for child in device("Test mouse")["submenu"]] == [send_label]
+            prop_set(None, None, DEVICE, "org.bluez.Device1", "UUIDs", v("as", []))
+            wait(lambda: device("Test mouse") is None, "empty submenu survived removal of OPP support with DisconnectItems disabled")
+            prop_set(None, None, SECOND_PHONE, "org.bluez.Device1", "Connected", v("b", False))
+            wait(lambda: device("File phone") is None, "disconnected device kept its submenu")
+            process.terminate()
+            assert process.wait(timeout=5) == 0
+            _, stderr = process.communicate()
+            assert not stderr, stderr
+            process = None
+            print("PASS: per-device Object Push action, target/source arguments, capability updates and plugin/power gating")
+            return
         if CONNECTIONS:
             results = []
             workers = []

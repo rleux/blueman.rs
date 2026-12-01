@@ -1,0 +1,27 @@
+device "airpods-noise" name="AirPods / noise control" plugin="AirPods" backend="aap" query-timeout-ms=3000 {
+    match "74ec2172-0bad-4d01-8f77-997b2be0722a" {
+        models "A2083" "A2084" "A2096" "A3184"
+    }
+    control "noise" label="Noise mode" kind="choice" getter=0 failure="AirPods did not confirm the noise mode" {
+        option 1 "Noise control off"
+        option 2 "Noise cancellation"
+        option 3 "Transparency"
+        write {
+            bytes 4 0 4 0 9 0 0x0d
+            param
+            bytes 0 0 0
+        }
+    }
+    menu {
+        details "details" loading="Connecting AirPods…" unavailable="Waiting for AirPods status"
+        choices "noise" {
+            option 1 "Noise control off"
+            option 2 "Noise cancellation"
+            option 3 "Transparency"
+        }
+        action "Reconnect AirPods controls" icon="view-refresh-symbolic" command="refresh"
+    }
+    status {
+        choice "noise"
+    }
+}

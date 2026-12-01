@@ -3,6 +3,17 @@ use super::*;
 pub(super) fn builtin_profiles() -> Vec<Rc<Profile>> {
     [
         (
+            "airpods",
+            "AirPods",
+            "AirPods",
+            "audio-headphones-symbolic",
+            Backend::Aap,
+            Match::Sdp {
+                service: aap::UUID.into(),
+                models: vec![],
+            },
+        ),
+        (
             "edifier-w820nb",
             "Edifier W820NB",
             "Edifier",
@@ -59,6 +70,21 @@ pub(super) fn builtin_profiles() -> Vec<Rc<Profile>> {
         };
         match backend {
             Backend::Edifier(model) => edifier_controls(&mut profile, model),
+            Backend::Aap => {
+                profile.menu = vec![
+                    MenuItem::Details {
+                        key: "details".into(),
+                        loading: "Connecting AirPods…".into(),
+                        unavailable: "Waiting for AirPods status".into(),
+                    },
+                    MenuItem::Action {
+                        label: "Reconnect AirPods controls".into(),
+                        icon: "view-refresh-symbolic".into(),
+                        command: Command::Refresh,
+                        tooltip: None,
+                    },
+                ];
+            }
             Backend::Hidpp(_) => {
                 profile.hid_features = vec![0x2201, 3, 0x1B04, 0x2130, 0x1004];
                 profile.menu = vec![

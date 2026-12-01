@@ -46,6 +46,10 @@ fn builtin_kdl_profiles_match_runtime_and_binary_format() {
     use blueman_rs_profile::binary::*;
     let database = blueman_rs_profilec::compile([
         (
+            "airpods.kdl".into(),
+            include_str!("../../../profiles/airpods.kdl").into(),
+        ),
+        (
             "w820.kdl".into(),
             include_str!("../../../profiles/edifier-w820nb.kdl").into(),
         ),

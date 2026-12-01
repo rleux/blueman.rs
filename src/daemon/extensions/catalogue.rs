@@ -49,15 +49,25 @@ impl Catalogue {
     fn matching_slot(&self, props: &Properties) -> Option<usize> {
         let uuids: Vec<String> = get(props, "UUIDs");
         let modalias = get::<String>(props, "Modalias").to_ascii_uppercase();
+        let matches = |entry: &IndexEntry| match &entry.matching {
+            MatchKey::Service(service) => {
+                uuids.iter().any(|uuid| uuid.eq_ignore_ascii_case(service))
+            }
+            MatchKey::Modalias(prefix) => modalias.starts_with(prefix),
+            MatchKey::Sdp { service, models } => {
+                uuids.iter().any(|uuid| uuid.eq_ignore_ascii_case(service))
+                    && (models.is_empty() || models.contains(&get::<String>(props, "AapModel")))
+            }
+        };
+        // Prefer model-specific SDP descriptions over the battery-only fallback.
         self.index()
             .entries
             .iter()
-            .position(|entry| match &entry.matching {
-                MatchKey::Service(service) => {
-                    uuids.iter().any(|uuid| uuid.eq_ignore_ascii_case(service))
-                }
-                MatchKey::Modalias(prefix) => modalias.starts_with(prefix),
+            .position(|e| {
+                matches!(&e.matching, MatchKey::Sdp { models, .. } if !models.is_empty())
+                    && matches(e)
             })
+            .or_else(|| self.index().entries.iter().position(matches))
     }
 
     fn service_slot(&self, uuid: &str) -> Option<usize> {

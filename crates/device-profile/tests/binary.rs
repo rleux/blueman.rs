@@ -6,7 +6,7 @@ use std::{io::Read, rc::Rc};
 include!("../../../tests/fixtures/extension-profile.rs");
 
 fn record(payload: &[u8], kind: u8) -> Vec<u8> {
-    let mut bytes = b"BTDB\x01\x00\x00\x00".to_vec();
+    let mut bytes = b"BTDB\x02\x00\x00\x00".to_vec();
     bytes[6] = kind;
     bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     let mut crc = crc32fast::Hasher::new();
@@ -21,9 +21,9 @@ fn record(payload: &[u8], kind: u8) -> Vec<u8> {
 fn roundtrip_profile_and_small_index_for_hundreds_of_devices() {
     let profile = fixture_profile();
     let bytes = encode_profile(&profile).unwrap();
-    // Freeze a nonempty v1 record as well as the empty-index golden below.
+    // Freeze a nonempty v2 record as well as the empty-index golden below.
     assert_eq!(bytes.len(), 781);
-    assert_eq!(&bytes[12..16], &[211, 203, 9, 117]);
+    assert_eq!(&bytes[12..16], &[147, 127, 144, 109]);
     let decoded = decode_profile(&bytes).unwrap();
     assert_eq!(&decoded, profile.as_ref());
     assert_eq!(encode_profile(&decoded).unwrap(), bytes);
@@ -46,10 +46,8 @@ fn roundtrip_profile_and_small_index_for_hundreds_of_devices() {
 }
 
 #[test]
-fn empty_index_has_stable_version_one_bytes() {
-    let golden = [
-        66, 84, 68, 66, 1, 0, 1, 0, 1, 0, 0, 0, 166, 136, 106, 157, 0,
-    ];
+fn empty_index_has_stable_version_two_bytes() {
+    let golden = [66, 84, 68, 66, 2, 0, 1, 0, 1, 0, 0, 0, 99, 180, 231, 164, 0];
     let index = DeviceIndex { entries: vec![] };
     assert_eq!(encode_index(&index).unwrap(), golden);
     assert_eq!(decode_index(&golden).unwrap(), index);
@@ -71,8 +69,8 @@ fn damaged_wrong_version_and_wrong_kind_records_are_rejected() {
     changed[7] = 1;
     assert!(matches!(decode_profile(&changed), Err(Error::Header)));
     changed = bytes.clone();
-    changed[4] = 2;
-    assert!(matches!(decode_profile(&changed), Err(Error::Version(2))));
+    changed[4] = 1;
+    assert!(matches!(decode_profile(&changed), Err(Error::Version(1))));
     assert!(matches!(decode_index(&bytes), Err(Error::WrongKind)));
     changed = bytes.clone();
     changed[20] ^= 1;

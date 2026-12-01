@@ -36,6 +36,15 @@ fn selector(key: &MatchKey) -> Result<String, Error> {
             require(uuid(service), "invalid service UUID")?;
             Ok(format!("service:{}", service.to_ascii_lowercase()))
         }
+        MatchKey::Sdp { service, models } => {
+            require(uuid(service), "invalid SDP service UUID")?;
+            let mut unique = std::collections::BTreeSet::new();
+            require(
+                models.iter().all(|m| id(m) && unique.insert(m)),
+                "invalid or duplicate SDP model",
+            )?;
+            Ok(format!("sdp:{}:{unique:?}", service.to_ascii_lowercase()))
+        }
         MatchKey::Modalias(prefix) => {
             require(
                 !prefix.is_empty()
@@ -53,6 +62,7 @@ fn selector(key: &MatchKey) -> Result<String, Error> {
 pub(super) fn index(index: &DeviceIndex) -> Result<(), Error> {
     let mut ids = HashSet::new();
     let mut keys = HashSet::new();
+    let mut sdp_models = HashSet::new();
     require(
         index.entries.len() <= super::MAX_DEVICES,
         "too many devices",
@@ -63,6 +73,19 @@ pub(super) fn index(index: &DeviceIndex) -> Result<(), Error> {
             "invalid profile or plugin ID",
         )?;
         require(ids.insert(&entry.id), "duplicate profile ID")?;
+        if let MatchKey::Sdp { service, models } = &entry.matching {
+            let models = if models.is_empty() {
+                vec![String::new()]
+            } else {
+                models.clone()
+            };
+            for model in models {
+                require(
+                    sdp_models.insert((service.to_ascii_lowercase(), model)),
+                    "overlapping SDP model selectors",
+                )?;
+            }
+        }
         require(
             keys.insert(selector(&entry.matching)?),
             "duplicate device selector",
@@ -131,6 +154,15 @@ pub(super) fn profile(profile: &Profile) -> Result<(), Error> {
     match (&profile.backend, &profile.matching) {
         (Backend::Edifier(_), Match::Gatt { notify, write, .. }) => {
             require(uuid(notify) && uuid(write), "invalid characteristic UUID")?;
+        }
+        (Backend::Aap, Match::Sdp { .. }) => {
+            require(
+                profile.prepare.is_empty()
+                    && profile.refresh.is_empty()
+                    && profile.power_off.is_none()
+                    && profile.hid_features.is_empty(),
+                "AAP uses pushed state, not queries",
+            )?;
         }
         (Backend::Hidpp(_), Match::Modalias(_)) => {
             require(

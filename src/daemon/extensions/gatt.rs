@@ -152,6 +152,15 @@ impl<R> GattSession<R> {
         Ok(())
     }
 
+    pub async fn resubscribe(&self, system: &gio::DBusConnection) -> Result<()> {
+        let previous = self.subscribed.replace(false);
+        let result = self.subscribe(system).await;
+        if result.is_err() {
+            self.subscribed.set(previous);
+        }
+        result
+    }
+
     pub async fn query(
         &self,
         system: &gio::DBusConnection,
@@ -171,6 +180,10 @@ impl<R> GattSession<R> {
 
     pub fn deliver(&self, key: u8, reply: R) {
         self.replies.deliver(key, reply);
+    }
+
+    pub fn cancel_queries(&self) {
+        self.replies.cancel();
     }
 
     pub fn invalidate(&self) -> bool {
@@ -209,6 +222,11 @@ mod tests {
         assert!(block_on(receiver).is_err());
         let (receiver, _request) = link.replies.begin(2).unwrap();
         link.subscribed.set(true);
+        link.cancel_queries();
+        assert!(block_on(receiver).is_err());
+        assert!(link.alive.get());
+        assert!(link.subscribed.get());
+        let (receiver, _request) = link.replies.begin(3).unwrap();
         assert!(link.invalidate());
         assert!(!link.alive.get());
         assert!(block_on(receiver).is_err());

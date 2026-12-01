@@ -15,6 +15,17 @@ pub(crate) trait DeviceIo {
     async fn query(&self, command: u8) -> Result<Updates>;
     async fn write(&self, bytes: &[u8]) -> Result<()>;
     async fn send(&self, bytes: &[u8]) -> Result<()>;
+    fn notification_based(&self) -> bool {
+        false
+    }
+    async fn write_notified(
+        &self,
+        _bytes: &[u8],
+        _keys: &[String],
+        _timeout: Duration,
+    ) -> Result<Updates> {
+        Err("Device does not support notification confirmation".into())
+    }
     fn expected_disconnect(&self) -> bool;
 }
 
@@ -247,18 +258,34 @@ impl Session {
         let control = self.control(id)?;
         let prepared = self.prepare_write(control, value)?;
         let started = Instant::now();
-        io.write(&prepared.bytes).await?;
-        pause(control.readback.delay_ms).await;
-        let mut response = vec![];
-        for attempt in 0..=control.readback.retries {
-            response = io.query(control.getter).await?;
-            if prepared.expected.iter().all(|(expected, value)| {
-                Self::matches(expected, value, response_value(&response, &expected.key))
-            }) {
-                break;
-            }
-            if attempt < control.readback.retries {
-                pause(control.readback.retry_ms).await;
+        let mut response;
+        if io.notification_based() {
+            let keys = prepared
+                .expected
+                .iter()
+                .map(|(e, _)| e.key.clone())
+                .collect::<Vec<_>>();
+            response = io
+                .write_notified(
+                    &prepared.bytes,
+                    &keys,
+                    Duration::from_millis(self.profile.query_timeout_ms),
+                )
+                .await?;
+        } else {
+            io.write(&prepared.bytes).await?;
+            pause(control.readback.delay_ms).await;
+            response = vec![];
+            for attempt in 0..=control.readback.retries {
+                response = io.query(control.getter).await?;
+                if prepared.expected.iter().all(|(expected, value)| {
+                    Self::matches(expected, value, response_value(&response, &expected.key))
+                }) {
+                    break;
+                }
+                if attempt < control.readback.retries {
+                    pause(control.readback.retry_ms).await;
+                }
             }
         }
         for (expected, value) in &prepared.expected {

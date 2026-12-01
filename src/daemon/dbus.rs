@@ -286,7 +286,8 @@ impl App {
                     true
                 }
             });
-            if !self.enabled("DisconnectItems") && extras.is_empty() {
+            let send_files = self.enabled("StandardItems") && supports_object_push(props);
+            if !self.enabled("DisconnectItems") && !send_files && extras.is_empty() {
                 continue;
             }
             let index = if let Some(index) = device_ids.get(path) {
@@ -310,10 +311,24 @@ impl App {
                 device.tooltip = extra.tooltip;
                 device.children.extend(extra.children);
             }
+            if !device.children.is_empty() && (send_files || self.enabled("DisconnectItems")) {
+                device.children.push(Row::separator(0));
+            }
+            if send_files {
+                let mut send = Row::new(
+                    0,
+                    "Send _Files…",
+                    "blueman-send-symbolic",
+                    Action::SendFiles(path.clone()),
+                );
+                send.sensitive = props
+                    .get("Adapter")
+                    .and_then(|value| value.get::<glib::variant::ObjectPath>())
+                    .and_then(|adapter| self.properties(adapter.as_str(), ADAPTER))
+                    .is_some_and(|adapter| get::<bool>(&adapter, "Powered"));
+                device.children.push(send);
+            }
             if self.enabled("DisconnectItems") {
-                if !device.children.is_empty() {
-                    device.children.push(Row::separator(0));
-                }
                 device.children.push(Row::new(
                     0,
                     "Disconnect",
@@ -324,18 +339,6 @@ impl App {
             menu.push(device);
         }
         drop(device_ids);
-        if self.enabled("StandardItems") {
-            menu.push(Row::separator(31 << 8));
-            let mut send = Row::new(
-                40 << 8,
-                "Send _Files to Device…",
-                "blueman-send-symbolic",
-                Action::Launch("blueman-sendto".into()),
-            );
-            send.sensitive = powered;
-            menu.push(send);
-            menu.push(Row::separator(51 << 8));
-        }
         if self.enabled("RecentConns") {
             let mut recent = self
                 .config("recent")
@@ -396,6 +399,9 @@ impl App {
             menu.push(row);
         }
         if self.enabled("StandardItems") {
+            if menu.last().is_some_and(|row| row.text.is_some()) {
+                menu.push(Row::separator(51 << 8));
+            }
             for (priority, label, icon, action) in [
                 (60, "_Devices…", "bluetooth-symbolic", Action::Manager),
                 (
@@ -456,6 +462,8 @@ impl App {
 
     pub(crate) async fn activate(self: &Rc<Self>, action: Action) -> Result<()> {
         match action {
+            Action::AncsRetry(device) => self.retry_ancs(&device).await?,
+            Action::Ams(device, command) => self.ams_command(&device, command).await?,
             Action::Extension(device, command) => self.extension_action(&device, command).await?,
             Action::None => return Err("menu item has no action".into()),
             Action::Power => self.set_power(!self.powered()).await?,
@@ -472,7 +480,31 @@ impl App {
             }
             Action::Disconnect(path) => self.disconnect_service(&path, ALL_PROFILES, 0).await?,
             Action::Connect(path, uuid) => self.connect_service(&path, &uuid).await?,
-            Action::Launch(program) => self.launch(&program),
+            Action::Launch(program) => self.launch(&program, &[]),
+            Action::SendFiles(path) => {
+                let props = self
+                    .properties(&path, DEVICE)
+                    .ok_or("device is unavailable")?;
+                if !self.enabled("StandardItems") || !supports_object_push(&props) {
+                    return Err("device does not support Object Push".into());
+                }
+                let destination =
+                    address(&get::<String>(&props, "Address")).ok_or("invalid device address")?;
+                let adapter = props
+                    .get("Adapter")
+                    .and_then(|value| value.get::<glib::variant::ObjectPath>())
+                    .and_then(|path| self.properties(path.as_str(), ADAPTER))
+                    .ok_or("device adapter is unavailable")?;
+                if !get::<bool>(&adapter, "Powered") {
+                    return Err("device adapter is powered off".into());
+                }
+                let source = address(&get::<String>(&adapter, "Address"))
+                    .ok_or("invalid adapter address")?;
+                self.launch(
+                    "blueman-sendto",
+                    &["--device", &destination, "--source", &source],
+                );
+            }
             Action::Manager => {
                 let toggle = self
                     .config("standard")

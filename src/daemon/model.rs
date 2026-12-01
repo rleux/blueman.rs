@@ -42,6 +42,12 @@ pub fn short_uuid(uuid: &str) -> Option<u16> {
     }
 }
 
+pub fn supports_object_push(props: &Properties) -> bool {
+    get::<Vec<String>>(props, "UUIDs")
+        .iter()
+        .any(|uuid| short_uuid(uuid) == Some(0x1105))
+}
+
 pub struct Settings {
     pub inner: Option<gio::Settings>,
 }
@@ -90,6 +96,9 @@ pub enum Action {
     Discoverable,
     Disconnect(String),
     Launch(String),
+    SendFiles(String),
+    Ams(String, Option<u8>),
+    AncsRetry(String),
     Manager,
     Plugins,
     About,

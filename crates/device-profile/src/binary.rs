@@ -1,4 +1,4 @@
-//! Version 1 records: BTDB, u16 LE version, u8 kind, zero reserved byte,
+//! Version 2 records: BTDB, u16 LE version, u8 kind, zero reserved byte,
 //! u32 LE payload length, u32 LE CRC32 (header without CRC + payload), Postcard payload.
 //! Changing the schema's field/variant order requires a format version bump.
 
@@ -8,7 +8,7 @@ use std::{fmt, io::Read};
 
 mod validate;
 
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 pub const MAX_PROFILE_BYTES: usize = 256 * 1024;
 pub const MAX_INDEX_BYTES: usize = 1024 * 1024;
 pub const MAX_ITEMS: usize = 256;

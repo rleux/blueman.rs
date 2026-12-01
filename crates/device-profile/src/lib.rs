@@ -36,6 +36,7 @@ pub enum Command {
 pub enum Backend {
     Edifier(EdifierCodec),
     Hidpp(u16),
+    Aap,
 }
 
 #[cfg_attr(feature = "binary", derive(serde::Serialize, serde::Deserialize))]
@@ -47,6 +48,11 @@ pub enum Match {
         write: String,
     },
     Modalias(String),
+    Sdp {
+        service: String,
+        #[cfg_attr(feature = "binary", serde(with = "crate::binary::items"))]
+        models: Vec<String>,
+    },
 }
 
 #[cfg_attr(feature = "binary", derive(serde::Serialize, serde::Deserialize))]
@@ -322,6 +328,11 @@ pub struct IndexEntry {
 pub enum MatchKey {
     Service(String),
     Modalias(String),
+    Sdp {
+        service: String,
+        #[cfg_attr(feature = "binary", serde(with = "crate::binary::items"))]
+        models: Vec<String>,
+    },
 }
 
 impl IndexEntry {
@@ -332,6 +343,10 @@ impl IndexEntry {
             matching: match &profile.matching {
                 Match::Gatt { service, .. } => MatchKey::Service(service.clone()),
                 Match::Modalias(prefix) => MatchKey::Modalias(prefix.clone()),
+                Match::Sdp { service, models } => MatchKey::Sdp {
+                    service: service.clone(),
+                    models: models.clone(),
+                },
             },
         }
     }

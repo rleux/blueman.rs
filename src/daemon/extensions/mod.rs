@@ -1,3 +1,8 @@
+mod aap;
+mod activation;
+mod ams;
+mod ancs;
+mod ancs_protocol;
 mod catalogue;
 mod controls;
 mod gatt;
@@ -49,6 +54,10 @@ impl Session {
 pub struct Extensions {
     profiles: RefCell<catalogue::Catalogue>,
     reload: reload::Reload,
+    activation: activation::Activation,
+    aap: aap::Aap,
+    ams: ams::Ams,
+    ancs: ancs::Ancs,
     pub(super) edifier: edifier::Edifier,
     pub(super) logitech: logitech::Logitech,
 }
@@ -64,6 +73,10 @@ impl Extensions {
         Self {
             profiles: RefCell::new(catalogue::Catalogue::builtin(profiles)),
             reload: reload::Reload::default(),
+            activation: activation::Activation::default(),
+            aap: aap::Aap::default(),
+            ams: ams::Ams::default(),
+            ancs: ancs::Ancs::default(),
             edifier: edifier::Edifier::default(),
             logitech: logitech::Logitech::default(),
         }
@@ -73,6 +86,10 @@ impl Extensions {
         Self {
             profiles: RefCell::new(catalogue::load_startup(inspect)),
             reload: reload::Reload::default(),
+            activation: activation::Activation::default(),
+            aap: aap::Aap::default(),
+            ams: ams::Ams::default(),
+            ancs: ancs::Ancs::default(),
             edifier: edifier::Edifier::default(),
             logitech: logitech::Logitech::default(),
         }
@@ -97,18 +114,26 @@ impl Extensions {
 
 impl App {
     pub fn update_extensions(self: &Rc<Self>) {
+        self.update_aap();
+        self.update_ams();
+        self.update_ancs();
         self.update_edifier();
         self.update_logitech();
         self.extensions.profiles.borrow().prune();
     }
 
     pub fn extension_value(self: &Rc<Self>, path: &str, interface: &str, changed: &Properties) {
+        self.ams_value(path, interface, changed);
+        self.ancs_value(path, interface, changed);
         self.edifier_value(path, interface, changed);
     }
 
     pub fn extension_rows(&self) -> Vec<(String, Row)> {
         let mut rows = self.edifier_rows();
+        rows.extend(self.aap_rows());
         rows.extend(self.logitech_rows());
+        rows.extend(self.ams_rows());
+        rows.extend(self.ancs_rows());
         rows
     }
 
@@ -116,6 +141,7 @@ impl App {
         regular
             .into_iter()
             .chain(self.edifier_ble_battery(path, address))
+            .chain(self.aap_battery(path))
             .min()
             .or_else(|| self.logitech_battery(path))
     }
@@ -136,6 +162,7 @@ impl App {
             .extensions
             .edifier
             .profile(device)
+            .or_else(|| self.extensions.aap.profile(device))
             .or_else(|| self.extensions.logitech.profile(device))
             .or_else(|| self.extensions.profile(&props))
             .ok_or("unsupported extension device")?;
@@ -143,6 +170,7 @@ impl App {
             return Err("device extension is disabled".into());
         }
         match (profile.backend, command) {
+            (Backend::Aap, command) => self.aap_command(device, command).await?,
             (Backend::Hidpp(_), Command::Refresh) => self.refresh_logitech(device),
             (Backend::Edifier(_), command) => self.edifier_command(device, command).await?,
             _ => return Err("unsupported extension command".into()),

@@ -182,6 +182,7 @@ fn profile(n: &mut Node<'_>) -> Result<Profile> {
         "edifier-v1" => Backend::Edifier(EdifierCodec::V1),
         "edifier-v2" => Backend::Edifier(EdifierCodec::V2),
         "hidpp" => Backend::Hidpp(n.required("product")?),
+        "aap" => Backend::Aap,
         _ => return Err(n.error("unknown backend")),
     };
     let mut matching = n.need("match")?;
@@ -193,6 +194,19 @@ fn profile(n: &mut Node<'_>) -> Result<Profile> {
             write: matching.required("write")?,
         },
         Backend::Hidpp(_) => Match::Modalias(selector),
+        Backend::Aap => {
+            let models = if let Some(mut list) = matching.one("models")? {
+                let models = list.args()?;
+                list.finish()?;
+                models
+            } else {
+                vec![]
+            };
+            Match::Sdp {
+                service: selector,
+                models,
+            }
+        }
     };
     matching.finish()?;
     let controls = n
@@ -283,7 +297,7 @@ fn profile(n: &mut Node<'_>) -> Result<Profile> {
             "query-error",
             match backend {
                 Backend::Edifier(_) => "Device did not answer the status query".into(),
-                Backend::Hidpp(_) => String::new(),
+                Backend::Hidpp(_) | Backend::Aap => String::new(),
             },
         )?,
         query_timeout_ms: n.default("query-timeout-ms", 3000)?,

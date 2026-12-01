@@ -1,0 +1,7 @@
+device "airpods" name="AirPods" plugin="AirPods" backend="aap" query-timeout-ms=3000 {
+    match "74ec2172-0bad-4d01-8f77-997b2be0722a"
+    menu {
+        details "details" loading="Connecting AirPods…" unavailable="Waiting for AirPods status"
+        action "Reconnect AirPods controls" icon="view-refresh-symbolic" command="refresh"
+    }
+}

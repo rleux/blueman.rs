@@ -445,6 +445,7 @@ impl App {
     pub fn shutdown(&self) {
         self.tray.borrow_mut().take();
         self.stop_profile_reload();
+        self.stop_aap();
         self.cancel_pairing();
         self.cancel_incoming_request();
         self.serial.stop();
