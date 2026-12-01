@@ -95,6 +95,7 @@ pub enum Action {
     About,
     Quit,
     Connect(String, String),
+    Extension(String, super::extensions::Command),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -106,9 +107,9 @@ pub struct Row {
     pub markup: bool,
     pub tooltip: Option<String>,
     pub children: Vec<Row>,
+    pub action: Action,
     pub toggle_type: Option<&'static str>,
     pub toggle_state: Option<bool>,
-    pub action: Action,
 }
 
 impl Row {
@@ -121,9 +122,9 @@ impl Row {
             markup: false,
             tooltip: None,
             children: vec![],
+            action,
             toggle_type: None,
             toggle_state: None,
-            action,
         }
     }
 
@@ -149,6 +150,13 @@ impl Row {
         }
         if let Some(tooltip) = &self.tooltip {
             props.insert("tooltip".into(), tooltip.to_variant());
+        }
+        if let Some(kind) = self.toggle_type {
+            props.insert("toggle_type".into(), kind.to_variant());
+            props.insert(
+                "toggle_state".into(),
+                self.toggle_state.map(i32::from).unwrap_or(-1).to_variant(),
+            );
         }
         if !self.children.is_empty() {
             props.insert(

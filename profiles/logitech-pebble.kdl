@@ -1,0 +1,9 @@
+device "logitech-pebble" name="Logitech Pebble" plugin="Logitech" icon="input-mouse-symbolic" backend="hidpp" product=0xb021 {
+    match "USB:V046DPB021"
+    hid-features 0x2201 3 0x1b04 0x2130 0x1004
+    menu {
+        details "details" loading="Reading mouse settings…" unavailable="Mouse settings unavailable"
+        separator
+        action "Refresh status" icon="view-refresh-symbolic" command="refresh"
+    }
+}

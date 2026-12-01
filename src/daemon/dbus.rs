@@ -191,11 +191,22 @@ impl App {
         let text = if active {
             connected
                 .iter()
+                .filter(|(path, props)| !self.is_extension_control(path, props))
                 .map(|(path, props)| {
                     let mut name =
                         glib::markup_escape_text(&get::<String>(props, "Alias")).to_string();
-                    if let Some(battery) = self.properties(path, BATTERY) {
-                        name.push_str(&format!(" 🔋{}%", get::<u8>(&battery, "Percentage")));
+                    let regular = self.properties(path, BATTERY).and_then(|battery| {
+                        battery
+                            .get("Percentage")
+                            .and_then(|value| value.get::<u8>())
+                    });
+                    let battery =
+                        self.extension_battery(path, &get::<String>(props, "Address"), regular);
+                    if let Some(percent) = battery {
+                        name.push_str(&format!(" 🔋{percent}%"));
+                    }
+                    if let Some(status) = self.extension_tooltip(&get::<String>(props, "Address")) {
+                        name.push_str(&format!(" — {status}"));
                     }
                     name
                 })
@@ -254,16 +265,65 @@ impl App {
         if self.enabled("StandardItems") {
             menu.push(Row::separator(21 << 8));
         }
-        if self.enabled("DisconnectItems") {
-            for (index, (path, props)) in connected.iter().take(256).enumerate() {
-                menu.push(Row::new(
-                    (25 << 8) + index as i32,
-                    &format!("Disconnect {}", get::<String>(props, "Alias")),
+        let mut device_extras = self.extension_rows();
+        let mut device_ids = self.device_menu_ids.borrow_mut();
+        device_ids.retain(|path, _| {
+            connected.iter().any(|(current, props)| {
+                current == path && !self.is_extension_control(current, props)
+            })
+        });
+        for (path, props) in connected
+            .iter()
+            .filter(|(path, props)| !self.is_extension_control(path, props))
+            .take(256)
+        {
+            let mut extras = Vec::new();
+            device_extras.retain(|(device, row)| {
+                if device == path {
+                    extras.push(row.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !self.enabled("DisconnectItems") && extras.is_empty() {
+                continue;
+            }
+            let index = if let Some(index) = device_ids.get(path) {
+                *index
+            } else {
+                let Some(index) =
+                    (0..=u8::MAX).find(|index| !device_ids.values().any(|used| used == index))
+                else {
+                    continue;
+                };
+                device_ids.insert(path.clone(), index);
+                index
+            };
+            let mut device = Row::new(
+                (25 << 8) + i32::from(index),
+                &get::<String>(props, "Alias"),
+                &get::<String>(props, "Icon"),
+                Action::None,
+            );
+            for extra in extras {
+                device.tooltip = extra.tooltip;
+                device.children.extend(extra.children);
+            }
+            if self.enabled("DisconnectItems") {
+                if !device.children.is_empty() {
+                    device.children.push(Row::separator(0));
+                }
+                device.children.push(Row::new(
+                    0,
+                    "Disconnect",
                     "bluetooth-disconnected-symbolic",
                     Action::Disconnect(path.clone()),
                 ));
             }
+            menu.push(device);
         }
+        drop(device_ids);
         if self.enabled("StandardItems") {
             menu.push(Row::separator(31 << 8));
             let mut send = Row::new(
@@ -291,19 +351,29 @@ impl App {
                     )
             });
             let mut row = Row::new(
-                52 << 8,
+                27 << 8,
                 "Recent _Connections…",
                 "document-open-recent-symbolic",
                 Action::None,
             );
             for item in recent
                 .into_iter()
+                .filter_map(|item| {
+                    let device = item.get("address").and_then(|address| {
+                        item.get("adapter")
+                            .and_then(|adapter| self.find_device_on_adapter(address, Some(adapter)))
+                    });
+                    if device.as_ref().is_some_and(|(path, props)| {
+                        get::<bool>(props, "Connected") || self.is_extension_control(path, props)
+                    }) {
+                        None
+                    } else {
+                        Some((item, device))
+                    }
+                })
                 .take(self.config("recent").value("max-items", 6_i32).clamp(1, 20) as usize)
             {
-                let device = item.get("address").and_then(|address| {
-                    item.get("adapter")
-                        .and_then(|adapter| self.find_device_on_adapter(address, Some(adapter)))
-                });
+                let (item, device) = item;
                 let uuid = item.get("uuid").cloned().unwrap_or_default();
                 let alias = item.get("alias").cloned().unwrap_or_default();
                 let name = item
@@ -324,7 +394,6 @@ impl App {
             }
             row.sensitive = powered && !row.children.is_empty();
             menu.push(row);
-            menu.push(Row::separator(53 << 8));
         }
         if self.enabled("StandardItems") {
             for (priority, label, icon, action) in [
@@ -387,6 +456,7 @@ impl App {
 
     pub(crate) async fn activate(self: &Rc<Self>, action: Action) -> Result<()> {
         match action {
+            Action::Extension(device, command) => self.extension_action(&device, command).await?,
             Action::None => return Err("menu item has no action".into()),
             Action::Power => self.set_power(!self.powered()).await?,
             Action::Discoverable => {

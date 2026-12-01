@@ -26,6 +26,7 @@ impl App {
                     if key == "plugin-list" {
                         app.read_enabled();
                     }
+                    app.update_extensions();
                     app.refresh();
                     app.update_autoconnect();
                     app.update_network();
@@ -56,6 +57,7 @@ impl App {
         self.config("general")
             .set("plugin-list", &overrides.to_variant())?;
         self.read_enabled();
+        self.update_extensions();
         if name == "AuthAgent" && !self.bluez_owner.borrow().is_empty() {
             if enabled {
                 self.register_agent().await?;
@@ -307,53 +309,12 @@ impl App {
         self.timers.borrow_mut().insert("rfkill", source);
     }
 
+    pub fn autoconnect_allowed(&self, path: &str, props: &Properties) -> bool {
+        !self.is_extension_control(path, props)
+    }
+
     pub fn update_autoconnect(self: &Rc<Self>) {
-        if let Some(source) = self.timers.borrow_mut().remove("autoconnect") {
-            source.remove();
-        }
-        if !self.enabled("AutoConnect") || !self.powered() || self.bluez_owner.borrow().is_empty() {
-            return;
-        }
-        let services = self
-            .config("autoconnect")
-            .value("services", Vec::<(String, String)>::new());
-        if services.is_empty() {
-            return;
-        }
-        let interval = self
-            .config("autoconnect")
-            .value("interval", 60_i32)
-            .clamp(30, 1800) as u32;
-        let source = glib::timeout_add_seconds_local(interval, || {
-            with_app(|app| {
-                let services = app
-                    .config("autoconnect")
-                    .value("services", Vec::<(String, String)>::new());
-                for (address, uuid) in services {
-                    let Some((path, props)) = app.find_device(&address) else {
-                        continue;
-                    };
-                    if get::<bool>(&props, "Connected") {
-                        continue;
-                    }
-                    let app = app.clone();
-                    spawn(async move {
-                        if app.connect_service(&path, &uuid).await.is_ok()
-                            && app.config("autoconnect").value("notification", true)
-                        {
-                            app.notify(
-                                &get::<String>(&props, "Alias"),
-                                "Automatically connected",
-                                "bluetooth-symbolic",
-                            );
-                        }
-                        Ok(())
-                    });
-                }
-            });
-            glib::ControlFlow::Continue
-        });
-        self.timers.borrow_mut().insert("autoconnect", source);
+        self.connections.update_autoconnect(self);
     }
 
     pub fn device_changed(
@@ -369,7 +330,7 @@ impl App {
                 .and_then(|value| value.get::<bool>())
             {
                 if connected != get::<bool>(old, "Connected") {
-                    if self.enabled("ConnectionNotifier") {
+                    if self.enabled("ConnectionNotifier") && !self.is_extension_control(path, old) {
                         let props = self.properties(path, DEVICE).unwrap_or_default();
                         self.notify(
                             &get::<String>(&props, "Alias"),
@@ -483,6 +444,7 @@ impl App {
 
     pub fn shutdown(&self) {
         self.tray.borrow_mut().take();
+        self.stop_profile_reload();
         self.cancel_pairing();
         self.cancel_incoming_request();
         self.serial.stop();

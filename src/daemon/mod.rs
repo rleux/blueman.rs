@@ -1,5 +1,10 @@
 mod agent;
+mod connection;
 mod dbus;
+mod edifier;
+mod edifier_protocol;
+mod extensions;
+mod logitech;
 pub(crate) mod model;
 mod network;
 mod plugins;
@@ -40,6 +45,8 @@ pub const PLUGINS: &[&str] = &[
     "NMDUNSupport",
     "TransferService",
     "ConnectionNotifier",
+    "Edifier",
+    "Logitech",
 ];
 thread_local! { static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) }; }
 
@@ -102,13 +109,16 @@ pub struct App {
     settings: BTreeMap<&'static str, Settings>,
     enabled: RefCell<BTreeSet<String>>,
     view: RefCell<View>,
+    device_menu_ids: RefCell<BTreeMap<String, u8>>,
     pending_power: Cell<bool>,
     rfkill: RefCell<BTreeMap<u32, (bool, bool)>>,
     rfkill_monitor: RefCell<Option<gio::FileMonitor>>,
     timers: RefCell<HashMap<&'static str, glib::SourceId>>,
+    connections: connection::Connections,
     agent: agent::Agent,
     transfer: transfer::Transfers,
     serial: serial::Serial,
+    extensions: extensions::Extensions,
     nap_registered: RefCell<BTreeSet<String>>,
     dns_monitor: RefCell<Option<gio::FileMonitor>>,
     inhibition: Cell<u32>,
@@ -326,17 +336,33 @@ impl App {
                             if let Some((path, interfaces)) =
                                 args.get::<(glib::variant::ObjectPath, Interfaces)>()
                             {
+                                let seen = interfaces.get(DEVICE).cloned();
                                 app.objects
                                     .borrow_mut()
                                     .entry(path.to_string())
                                     .or_default()
                                     .extend(interfaces);
+                                app.update_autoconnect();
+                                if let Some(props) = seen {
+                                    app.connections.observed(&app, path.as_str(), &props);
+                                }
                             }
                         }
                         "InterfacesRemoved" => {
                             if let Some((path, interfaces)) =
                                 args.get::<(glib::variant::ObjectPath, Vec<String>)>()
                             {
+                                if interfaces.iter().any(|interface| {
+                                    interface == ADAPTER || interface == "org.bluez.NetworkServer1"
+                                }) {
+                                    app.nap_registered.borrow_mut().remove(path.as_str());
+                                }
+                                if interfaces.iter().any(|interface| interface == ADAPTER) {
+                                    app.connections.forget_adapter(path.as_str());
+                                }
+                                if interfaces.iter().any(|interface| interface == DEVICE) {
+                                    app.connections.forget(path.as_str());
+                                }
                                 if let Some(object) =
                                     app.objects.borrow_mut().get_mut(path.as_str())
                                 {
@@ -348,6 +374,7 @@ impl App {
                         }
                         _ => return,
                     }
+                    app.update_extensions();
                     app.refresh();
                     app.update_autoconnect();
                     app.update_wakelock();
@@ -385,7 +412,18 @@ impl App {
                             props.remove(key);
                         }
                     }
+                    if interface == ADAPTER && changed.contains_key("Powered") {
+                        app.connections.forget_adapter(path);
+                    }
+                    if interface == DEVICE {
+                        app.connections.observed(&app, path, &changed);
+                    }
                     app.device_changed(path, &interface, &old, &changed);
+                    app.extension_value(path, &interface, &changed);
+                    if interface != "org.bluez.GattCharacteristic1" || changed.contains_key("Flags")
+                    {
+                        app.update_extensions();
+                    }
                     app.refresh();
                     if interface == ADAPTER && changed.contains_key("Powered") {
                         app.update_autoconnect();
@@ -429,6 +467,7 @@ impl App {
             |_, _, owner| {
                 let owner = owner.to_string();
                 with_app(|app| {
+                    app.connections.clear();
                     *app.bluez_owner.borrow_mut() = owner.clone();
                     spawn(async move {
                         let snapshot = call(
@@ -444,6 +483,7 @@ impl App {
                             return Ok(());
                         }
                         *app.objects.borrow_mut() = Self::load_snapshot(&snapshot)?;
+                        app.update_extensions();
                         app.refresh();
                         app.update_autoconnect();
                         app.update_wakelock();
@@ -457,9 +497,11 @@ impl App {
             },
             |_, _| {
                 with_app(|app| {
+                    app.connections.clear();
                     app.bluez_owner.borrow_mut().clear();
                     app.objects.borrow_mut().clear();
                     app.nap_registered.borrow_mut().clear();
+                    app.update_extensions();
                     app.bluez_agent_lost();
                     app.refresh();
                     app.update_autoconnect();
@@ -535,13 +577,16 @@ pub fn run() -> Result<()> {
         settings,
         enabled: RefCell::new(BTreeSet::new()),
         view: RefCell::new(View::default()),
+        device_menu_ids: RefCell::new(BTreeMap::new()),
         pending_power: Cell::new(false),
         rfkill: RefCell::new(BTreeMap::new()),
         rfkill_monitor: RefCell::new(None),
         timers: RefCell::new(HashMap::new()),
+        connections: connection::Connections::default(),
         agent: agent::Agent::default(),
         transfer: transfer::Transfers::default(),
         serial: serial::Serial::default(),
+        extensions: extensions::Extensions::startup(inspect),
         nap_registered: RefCell::new(BTreeSet::new()),
         dns_monitor: RefCell::new(None),
         inhibition: Cell::new(0),
@@ -584,8 +629,13 @@ pub fn run() -> Result<()> {
     app.watch_rfkill();
     app.watch_transfers()?;
     app.watch_settings();
+    app.watch_profile_database();
     app.watch_dns();
     app.refresh();
+    glib::source::unix_signal_add_local(1, || {
+        with_app(|app| app.schedule_profile_reload());
+        glib::ControlFlow::Continue
+    });
     for signal in [2, 15] {
         glib::source::unix_signal_add_local(signal, || {
             with_app(|app| app.loop_.quit());

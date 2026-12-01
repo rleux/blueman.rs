@@ -96,7 +96,7 @@ impl App {
             "/org/blueman/mechanism",
             "org.blueman.Mechanism",
             "OpenRFCOMM",
-            (port,).to_variant(),
+            (f64::from(port),).to_variant(),
         )
         .await
         {
@@ -154,7 +154,7 @@ impl App {
             "/org/blueman/mechanism",
             "org.blueman.Mechanism",
             "CloseRFCOMM",
-            (port,).to_variant(),
+            (f64::from(port),).to_variant(),
         )
         .await?;
         if let Some((_, Some(child))) = self.serial.ports.borrow_mut().remove(&port) {

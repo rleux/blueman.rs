@@ -6,161 +6,6 @@ const NM_SETTINGS: &str = "/org/freedesktop/NetworkManager/Settings";
 type ConnectionSettings = HashMap<String, Properties>;
 
 impl App {
-    pub async fn connect_service(self: &Rc<Self>, path: &str, uuid: &str) -> Result<()> {
-        let device = self
-            .properties(path, DEVICE)
-            .ok_or("unknown Bluetooth device")?;
-        let uuid = uuid.to_ascii_lowercase();
-        if uuid != ALL_PROFILES && short_uuid(&uuid).is_none() {
-            return Err("unsupported service UUID".into());
-        }
-        self.remember_connection(path, &device, &uuid)?;
-        match short_uuid(&uuid) {
-            Some(0x1115..=0x1117) if self.enabled("NMPANSupport") => {
-                self.nm_connect(&device, false).await?
-            }
-            Some(0x1103) if self.enabled("NMDUNSupport") => self.nm_connect(&device, true).await?,
-            Some(0x1101) if self.enabled("SerialManager") => {
-                self.serial_connect(path, &device, &uuid).await?
-            }
-            Some(0x1115..=0x1117) => {
-                call(
-                    &self.system,
-                    "org.bluez",
-                    path,
-                    "org.bluez.Network1",
-                    "Connect",
-                    (&uuid,).to_variant(),
-                )
-                .await?;
-            }
-            _ if uuid == ALL_PROFILES => {
-                call(
-                    &self.system,
-                    "org.bluez",
-                    path,
-                    DEVICE,
-                    "Connect",
-                    ().to_variant(),
-                )
-                .await?;
-            }
-            _ => {
-                call(
-                    &self.system,
-                    "org.bluez",
-                    path,
-                    DEVICE,
-                    "ConnectProfile",
-                    (&uuid,).to_variant(),
-                )
-                .await?;
-            }
-        }
-        Ok(())
-    }
-
-    pub async fn disconnect_service(
-        self: &Rc<Self>,
-        path: &str,
-        uuid: &str,
-        port: i16,
-    ) -> Result<()> {
-        let device = self
-            .properties(path, DEVICE)
-            .ok_or("unknown Bluetooth device")?;
-        match short_uuid(uuid) {
-            Some(0x1115..=0x1117) if self.enabled("NMPANSupport") => {
-                self.nm_disconnect(&device).await?
-            }
-            Some(0x1103) if self.enabled("NMDUNSupport") => self.nm_disconnect(&device).await?,
-            Some(0x1101) if self.enabled("SerialManager") => self.serial_disconnect(port).await?,
-            Some(0x1115..=0x1117) => {
-                call(
-                    &self.system,
-                    "org.bluez",
-                    path,
-                    "org.bluez.Network1",
-                    "Disconnect",
-                    ().to_variant(),
-                )
-                .await?;
-            }
-            _ if uuid == ALL_PROFILES => {
-                call(
-                    &self.system,
-                    "org.bluez",
-                    path,
-                    DEVICE,
-                    "Disconnect",
-                    ().to_variant(),
-                )
-                .await?;
-            }
-            _ if short_uuid(uuid).is_some() => {
-                call(
-                    &self.system,
-                    "org.bluez",
-                    path,
-                    DEVICE,
-                    "DisconnectProfile",
-                    (uuid,).to_variant(),
-                )
-                .await?;
-            }
-            _ => return Err("unsupported service UUID".into()),
-        }
-        Ok(())
-    }
-
-    fn remember_connection(
-        self: &Rc<Self>,
-        path: &str,
-        device: &Properties,
-        uuid: &str,
-    ) -> Result<()> {
-        if !self.enabled("RecentConns") {
-            return Ok(());
-        }
-        let adapter_path = device
-            .get("Adapter")
-            .and_then(|value| value.get::<glib::variant::ObjectPath>())
-            .ok_or("device has no adapter")?;
-        let adapter = self
-            .properties(adapter_path.as_str(), ADAPTER)
-            .ok_or("device adapter is unavailable")?;
-        let mut recent = self
-            .config("recent")
-            .value("recent-connections", Vec::<HashMap<String, String>>::new());
-        let address: String = get(device, "Address");
-        let adapter_address: String = get(&adapter, "Address");
-        recent.retain(|item| {
-            item.get("address") != Some(&address)
-                || item.get("adapter") != Some(&adapter_address)
-                || item.get("uuid").map(String::as_str) != Some(uuid)
-        });
-        recent.push(HashMap::from([
-            ("adapter".into(), adapter_address),
-            ("address".into(), address),
-            ("alias".into(), get(device, "Alias")),
-            ("icon".into(), get(device, "Icon")),
-            ("name".into(), service_name(uuid).into()),
-            ("uuid".into(), uuid.into()),
-            (
-                "time".into(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_secs_f64()
-                    .to_string(),
-            ),
-            ("device".into(), path.into()),
-        ]));
-        self.config("recent")
-            .set("recent-connections", &recent.to_variant())?;
-        self.refresh();
-        Ok(())
-    }
-
     async fn nm_profiles(&self) -> Result<Vec<(glib::variant::ObjectPath, ConnectionSettings)>> {
         let reply = call(
             &self.system,
@@ -211,7 +56,7 @@ impl App {
             .ok_or_else(|| "NetworkManager Bluetooth device was not found".into())
     }
 
-    async fn nm_connect(&self, device: &Properties, dun: bool) -> Result<()> {
+    pub(super) async fn nm_connect(&self, device: &Properties, dun: bool) -> Result<()> {
         let address: String = get(device, "Address");
         let device_path = self.nm_device(&address).await?;
         let kind = if dun { "dun" } else { "panu" };
@@ -400,7 +245,7 @@ impl App {
         result
     }
 
-    async fn nm_disconnect(&self, device: &Properties) -> Result<()> {
+    pub(super) async fn nm_disconnect(&self, device: &Properties) -> Result<()> {
         let path = self.nm_device(&get::<String>(device, "Address")).await?;
         let reply = call(
             &self.system,
@@ -437,6 +282,9 @@ impl App {
             return;
         }
         for (path, _) in self.adapters() {
+            if self.properties(&path, "org.bluez.NetworkServer1").is_none() {
+                continue;
+            }
             let registered = self.nap_registered.borrow().contains(&path);
             if on == registered {
                 continue;
@@ -558,14 +406,5 @@ impl App {
             }
             Err(error) => crate::logging::write(6, error),
         }
-    }
-}
-
-fn service_name(uuid: &str) -> &str {
-    match short_uuid(uuid) {
-        Some(0x1101) => "Serial Port",
-        Some(0x1103) => "Dial-up Networking",
-        Some(0x1115..=0x1117) => "Personal Area Networking",
-        _ => "Audio and input profiles",
     }
 }

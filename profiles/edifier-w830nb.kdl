@@ -1,0 +1,120 @@
+device "edifier-w830nb" name="Edifier W830NB" plugin="Edifier" backend="edifier-v2" query-error="Edifier did not answer the status query" {
+    match "4809e001-1a48-11e9-ab14-d663bd873d93" notify="48090001-1a48-11e9-ab14-d663bd873d93" write="48090002-1a48-11e9-ab14-d663bd873d93"
+    control "noise" label="Noise mode" kind="choice" getter=0xcc failure="Headphones did not apply the noise mode" {
+        option 1 "Noise cancellation"
+        option 4 "Ambient sound"
+        option 5 "Normal"
+        write when=4 {
+            bytes 0xc1 0x10 4
+            param cached="ambient" default=0 add=6
+            also "ambient" cached="ambient" default=0
+        }
+        write {
+            bytes 0xc1 0x10
+            param
+        }
+        readback settle-ms=3000 {
+            settle "noise"
+        }
+    }
+    control "game" label="Game mode" icon="input-gaming-symbolic" kind="bool" getter=8 failure="Headphones did not apply the sound effect" {
+        write when=#true {
+            bytes 9 1 6
+        }
+        write {
+            bytes 9
+            param
+        }
+        readback retries=4 settle-ms=3000 {
+            settle "game"
+        }
+    }
+    control "ambient" label="Ambient strength" icon="audio-volume-high-symbolic" kind="number" min=-3 max=3 getter=0xcc failure="Headphones did not apply ambient strength" {
+        write {
+            bytes 0xc1 0x10 4
+            param add=6
+            also "noise" fixed=4
+        }
+        readback settle-ms=3000 {
+            settle "noise" fixed=4
+        }
+    }
+    control "prompt" label="Prompt volume" icon="audio-volume-low-symbolic" kind="number" min=0 max=15 getter=5 failure="Headphones did not apply prompt volume" remember-nonzero=1 {
+        write {
+            bytes 6
+            param
+        }
+    }
+    control "sleep" label="Sleep timer" icon="alarm-symbolic" kind="number" min=0 max=180 getter=0xd3 failure="Headphones did not apply the sleep timer" {
+        expected "sleep" early-by=1 min-actual=1 unknown-error="Headphones did not report the sleep duration; the timer may be active"
+        write when=0 {
+            bytes 0xd2
+            expected "sleep"
+        }
+        write {
+            bytes 0xd1 0
+            param
+        }
+    }
+    control "idle" label="Idle power-off after 30 min" icon="system-suspend-symbolic" kind="bool" getter=0xd7 failure="Headphones did not apply idle power-off" unavailable="The headphones have not reported idle power-off support" {
+        write {
+            bytes 0xd6
+            param
+        }
+    }
+    prepare {
+        query 0xc8 missing="address" after-ms=150
+    }
+    refresh {
+        query 0xcc
+        query 8 delay-ms=150
+        query 5 delay-ms=150
+        query 0xc6 missing="firmware" delay-ms=150
+        query 0xd0 delay-ms=150
+        query 0xd3 delay-ms=150
+        query 0x43 missing="equalizer" delay-ms=150
+        query 0xd7 once=#true delay-ms=150 optional-timeout=#true
+    }
+    refresh-clear "equalizer"
+    refresh-retry 0xd7
+    invalidate 0xd6 0xd7
+    invalidate 0xd7 0xd7
+    power-off 0xce
+    status {
+        choice "noise"
+        enabled "game" label="Game mode"
+    }
+    menu {
+        choices "noise" {
+            option 1 "Noise cancellation"
+            option 4 "Ambient sound"
+            option 5 "Normal"
+            unknown-tip 4 "ambient" "Selects Ambient sound at neutral strength until a stored strength has been reported."
+        }
+        separator
+        toggle "game" tooltip="Toggles the verified additional sound profile. Other device profiles are not controlled here."
+        separator
+        stepper "ambient" unknown="select Ambient sound" decrease="Ambient weaker" increase="Ambient stronger" tooltip="Changing strength enables Ambient sound mode."
+        separator
+        stepper "prompt" format="fraction" denominator=15 decrease="Prompts quieter" increase="Prompts louder"
+        mute "prompt" label="Mute prompts" icon="audio-volume-muted-symbolic" muted-tip="Unmute restores prompt volume to {restore}/15." unmuted-tip="Set prompt volume to zero."
+        separator
+        info "firmware" label="Firmware" format="version" icon="dialog-information-symbolic"
+        info "equalizer" label="Custom EQ" format="frequencies" unknown="" optional=#true icon="multimedia-equalizer-symbolic"
+        separator
+        info "sleep" label="Sleep timer" format="timer" unknown="unavailable" icon="alarm-symbolic" tooltip="Last device report; this is not a live countdown."
+        choices "sleep" tooltip="Sets the headphone's sleep timer. Selecting a duration restarts it." {
+            option 0 "Sleep timer off"
+            option 15 "Sleep in 15 min"
+            option 30 "Sleep in 30 min"
+            option 60 "Sleep in 60 min"
+            option 120 "Sleep in 120 min"
+        }
+        separator
+        toggle "idle" tooltip="Powers headphones off after 30 minutes with no audio input." unknown-tip="The firmware did not report idle-off state. Refresh status retries the query."
+        separator
+        action "Refresh status" icon="view-refresh-symbolic" command="refresh"
+        separator
+        action "Power off headphones" icon="system-shutdown-symbolic" command="power-off" tooltip="Stops audio and powers the headphones off. Use their power button to turn them on again."
+    }
+}

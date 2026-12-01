@@ -5,12 +5,20 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 default-run = "blueman-rs"
 
+[workspace]
+members = ["crates/device-profile", "crates/profilec"]
+resolver = "2"
+
 [dependencies]
+blueman-rs-profile = { path = "crates/device-profile", features = ["database"] }
 zbus = "=5.19.0"
 gtk = "0.18"
 futures-lite = "2"
 libc = "0.2"
 futures-channel = "0.3"
+
+[dev-dependencies]
+blueman-rs-profilec = { path = "crates/profilec" }
 
 [profile.release]
 strip = true

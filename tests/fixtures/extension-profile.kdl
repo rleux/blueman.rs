@@ -1,0 +1,39 @@
+device "fixture-headset" name="Profile fixture" plugin="Edifier" backend="edifier-v1" query-error="Fixture query timed out" query-timeout-ms=100 {
+    match "f00d0001-0000-4000-8000-000000000001" notify="f00d0002-0000-4000-8000-000000000001" write="f00d0003-0000-4000-8000-000000000001"
+    control "focus" label="Focus mode" kind="bool" getter=8 failure="Fixture did not apply focus mode" {
+        expected "game"
+        write {
+            bytes 9
+            param
+        }
+        readback delay-ms=0
+    }
+    control "alert-level" label="Alert level" icon="audio-volume-low-symbolic" kind="number" min=0 max=8 getter=5 failure="Fixture did not apply alert level" remember-nonzero=3 {
+        expected "prompt"
+        write {
+            bytes 6
+            param
+        }
+        readback delay-ms=0
+    }
+    prepare {
+        query 0xc8 missing="address"
+    }
+    refresh {
+        query 8 once=#true
+        query 5
+        query 0xc6 missing="firmware"
+    }
+    refresh-retry 8
+    invalidate 0xf1 8
+    status {
+        enabled "game" label="Focus active"
+    }
+    menu {
+        toggle "focus"
+        stepper "alert-level" format="fraction" denominator=8 decrease="Alert quieter" increase="Alert louder"
+        mute "alert-level" label="Silence alerts" icon="audio-volume-muted-symbolic" muted-tip="Restore level {restore}" unmuted-tip="Set alert level to zero"
+        info "firmware" label="Fixture firmware" format="version" icon="dialog-information-symbolic"
+        action "Read fixture" icon="view-refresh-symbolic" command="refresh"
+    }
+}
