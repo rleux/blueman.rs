@@ -48,6 +48,28 @@ pub fn supports_object_push(props: &Properties) -> bool {
         .any(|uuid| short_uuid(uuid) == Some(0x1105))
 }
 
+pub fn supports_airdrop(props: &Properties) -> bool {
+    is_iphone(props)
+}
+
+pub fn is_iphone(props: &Properties) -> bool {
+    get::<bool>(props, "Paired")
+        && (get::<String>(props, "Name")
+            .to_ascii_lowercase()
+            .contains("iphone")
+            || (get::<String>(props, "Icon") == "phone"
+                && (get::<String>(props, "Modalias")
+                    .to_ascii_lowercase()
+                    .contains(":v004c")
+                    || get::<Vec<String>>(props, "UUIDs").iter().any(|uuid| {
+                        matches!(
+                            uuid.to_ascii_lowercase().as_str(),
+                            "89d3502b-0f36-433a-8ef4-c502ad55f8dc"
+                                | "7905f431-b5ce-4e99-a40f-4b1e122d00d0"
+                        )
+                    }))))
+}
+
 pub struct Settings {
     pub inner: Option<gio::Settings>,
 }
@@ -95,7 +117,9 @@ pub enum Action {
     Power,
     Discoverable,
     NetworkSharing(bool),
+    AirDrop(bool),
     Disconnect(String),
+    AutoConnect(String, bool),
     Launch(String),
     SendFiles(String),
     Ams(String, Option<u8>),

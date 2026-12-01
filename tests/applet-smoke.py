@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+import json
 """Isolated applet integration test; run under dbus-run-session and xvfb-run."""
 import os
 import pathlib
@@ -19,16 +20,31 @@ bus = Gio.bus_get_sync(Gio.BusType.SESSION)
 loop = GLib.MainLoop()
 W830 = "--w830" in sys.argv
 PROFILE_RELOAD = "--profile-reload" in sys.argv
-ANCS = "--ancs" in sys.argv
+BLE_PAIRING = "--ble-pairing" in sys.argv
+ANCS = "--ancs" in sys.argv or BLE_PAIRING
 MPRIS_MULTI = "--mpris-multi" in sys.argv
-AMS = "--ams" in sys.argv or MPRIS_MULTI
+AMS = "--ams" in sys.argv or MPRIS_MULTI or BLE_PAIRING
 SEND_FILES_MENU = "--send-files-menu" in sys.argv
 LIFECYCLE = "--lifecycle" in sys.argv
 NAP = "--nap" in sys.argv
+AUTO_RECEIVE = "--airdrop-auto" in sys.argv or "--airdrop-auto-unavailable" in sys.argv
+AIRDROP = "--airdrop" in sys.argv or AUTO_RECEIVE
+ADV_MONITOR_MANAGER = "org.bluez.AdvertisementMonitorManager1"
+ADV_MONITOR = "org.bluez.AdvertisementMonitor1"
+air_monitor = {}
+ADVERTISING = "org.bluez.LEAdvertisingManager1"
+ADVERTISEMENT = "org.bluez.LEAdvertisement1"
+air_adverts = {}
+air_attempts = []
+air_control = {"hold": False, "held": [], "fail": False}
+AUTOCONNECT_PHONE = "--autoconnect-phone" in sys.argv
 AUTOCONNECT_RETRY = "--autoconnect-retry" in sys.argv
-AUTOCONNECT = "--autoconnect" in sys.argv or AUTOCONNECT_RETRY
+AUTOCONNECT = "--autoconnect" in sys.argv or AUTOCONNECT_RETRY or AUTOCONNECT_PHONE
 CONNECTIONS = "--connections" in sys.argv
 connection_ops = []
+phone_adverts = {}
+pair_control = {'calls':[], 'held':[], 'cancelled':0, 'busy':False}
+presence_control = {'fail':False,'hold':False,'held':[],'registrations':[],'unregistered':[],'intervals':{}}
 connection_active = {"count": 0, "maximum": 0}
 MODEL = "W830NB" if W830 else "W820NB"
 SOUND_TOGGLE = "Game mode"
@@ -111,7 +127,7 @@ shared = root_path / "shared"
 shared.mkdir()
 shutil.copy("/usr/share/glib-2.0/schemas/org.blueman.gschema.xml", root_path)
 extra_settings = ""
-if LIFECYCLE or AUTOCONNECT or CONNECTIONS or SEND_FILES_MENU or AMS or ANCS or NAP:
+if LIFECYCLE or AUTOCONNECT or CONNECTIONS or SEND_FILES_MENU or AMS or ANCS or NAP or AIRDROP:
     extra_settings = "[org.blueman.general]\nplugin-list=['!Edifier', '!Logitech', '!StatusIcon']\n"
 if LIFECYCLE:
     extra_settings += "[org.blueman.network]\nnap-enable=true\n"
@@ -122,8 +138,11 @@ if AUTOCONNECT:
     if schema.find("./key[@name='interval']") is None:
         ET.SubElement(ET.SubElement(schema, "key", name="interval", type="i"), "default").text = "30"
     schema_xml.write(schema_path)
-    extra_settings += ("[org.blueman.plugins.autoconnect]\ninterval=30\n"
-        "services=[('01:23:45:67:89:B0', '00000000-0000-0000-0000-000000000000')]\n")
+    auto_services=[('01:23:45:67:89:B0','00000000-0000-0000-0000-000000000000')]
+    if AUTOCONNECT_PHONE:
+        auto_services.extend([('01:23:45:67:89:AE','00000000-0000-0000-0000-000000000000'),
+                              ('01:23:45:67:89:AB','00000000-0000-0000-0000-000000000000')])
+    extra_settings += f"[org.blueman.plugins.autoconnect]\ninterval=30\nservices={auto_services!r}\n"
 (root_path / "99-test.gschema.override").write_text(
     f"[org.blueman.transfer]\nopp-accept=true\nshared-path='{shared}'\n"
     + extra_settings +
@@ -176,6 +195,17 @@ objects = {
 }
 
 
+RADIO_PATH='/org/blueman/AirDropRadio'
+RADIO_INTERFACE='org.blueman.AirDropRadio.Radio1'
+radio_calls=[]
+if AIRDROP:
+    objects[RADIO_PATH]={RADIO_INTERFACE:{'State':v('s','idle'), 'Lease':v('t',0)}}
+    objects[ADAPTER][ADVERTISING] = {"SupportedInstances": v("y", 12), "ActiveInstances": v("y", 0)}
+    if AUTO_RECEIVE:
+        objects[ADAPTER][ADV_MONITOR_MANAGER] = {"SupportedMonitorTypes": v("as", ["or_patterns"])}
+        objects[ADAPTER]["org.bluez.Adapter1"]["Alias"] = v("s", "Pilot ThinkPad")
+
+
 if SEND_FILES_MENU:
     SECOND_ADAPTER = "/org/bluez/hci1"
     SECOND_PHONE = SECOND_ADAPTER + "/dev_01_23_45_67_89_B1"
@@ -222,7 +252,7 @@ if ANCS:
     ANCS_SOURCE = ANCS_SERVICE + "/char2001"
     ANCS_DATA = ANCS_SERVICE + "/char2002"
     ANCS_CONTROL = ANCS_SERVICE + "/char2003"
-    ancs = {"fail": True, "hold": False, "held": False, "drop": False, "bad": False, "requests": [], "subscriptions": [], "notify_hold": False, "notify_held": False}
+    ancs = {"fail": True, "hold": False, "held": False, "drop": False, "bad": False, "requests": [], "subscriptions": [], "notify_hold": False, "notify_held": False, "actions": [], "labels": ("Open", "Dismiss"), "requested_labels": {}}
     objects[DEVICE]["org.bluez.Device1"].update(ServicesResolved=v("b", False), UUIDs=v("as", ["7905f431-b5ce-4e99-a40f-4b1e122d00d0"]))
     objects[ANCS_SERVICE] = {"org.bluez.GattService1": {"Device": v("o", DEVICE), "UUID": v("s", "7905f431-b5ce-4e99-a40f-4b1e122d00d0")}}
     for path, uuid, flags in [(ANCS_SOURCE, "9fbf120d-6301-42d9-8c58-25e699a21dbd", ["notify"]), (ANCS_DATA, "22eac6e9-24d6-4bb5-be44-b36ace7c7bfb", ["notify"]), (ANCS_CONTROL, "69d1d8f3-45e1-49a8-9821-9bbdfdaad9d9", ["write"])]:
@@ -233,7 +263,9 @@ if ANCS:
 
     def ancs_reply(uid, title="Hello", message="Message <b>literal</b> 👋"):
         data = bytes([0]) + uid.to_bytes(4, "little")
-        for attribute, text in [(0,"com.example.mail"),(1,title),(2,"Subtitle"),(3,message)]:
+        attributes=[(0,"com.example.mail"),(1,title),(2,"Subtitle"),(3,message)]
+        attributes += [(id,ancs["labels"][id-6]) for id in ancs["requested_labels"].get(uid,[])]
+        for attribute, text in attributes:
             raw = text.encode()
             data += bytes([attribute]) + len(raw).to_bytes(2,"little") + raw
         for i in range(0, len(data), 2):
@@ -260,11 +292,124 @@ def call(dest, path, interface, method, signature=None, args=(), connection=bus)
         v(signature, args) if signature else None, None, Gio.DBusCallFlags.NONE, 15000, None).unpack()
 
 
+if AUTOCONNECT_PHONE or BLE_PAIRING:
+    objects[ADAPTER][ADVERTISING] = {'SupportedInstances':v('y',12), 'ActiveInstances':v('y',0)}
+if AUTOCONNECT_PHONE:
+    objects[ADAPTER]['org.bluez.Adapter1']['Alias']=v('s','Pilot ThinkPad')
+    objects[RECENT]['org.bluez.Device1'].update({'Name':v('s','Pilot iPhone'),'Icon':v('s','phone'),'Paired':v('b',True),'Trusted':v('b',True),'RSSI':v('n',-50)})
+    objects[M650]['org.bluez.Device1'].update(Paired=v('b',True), UUIDs=v('as',['00001812-0000-1000-8000-00805f9b34fb']))
+    objects[DEVICE]['org.bluez.Device1']['Paired']=v('b',True)
+
+if BLE_PAIRING:
+    objects[ADAPTER]['org.bluez.Adapter1'].update(Pairable=v('b',True), Alias=v('s','Pairing host'))
+    objects[DEVICE]['org.bluez.Device1'].update(Name=v('s','ANCS-capable device'), Connected=v('b',False),
+        Paired=v('b',False), Bonded=v('b',False), Trusted=v('b',False), AddressType=v('s','public'))
+    objects[HEADPHONE]['org.bluez.Device1']['UUIDs']=v('as',['7905f431-b5ce-4e99-a40f-4b1e122d00d0'])
+    ancs['fail']=False
+
 def method(connection, sender, path, interface, member, parameters, invocation):
     args = parameters.unpack()
     calls.append((member, args))
     if member == "RegisterStatusNotifierItem":
         tray_registrations.append((sender, args[0]))
+    if (AUTOCONNECT_PHONE or BLE_PAIRING) and interface == ADVERTISING:
+        root=args[0]
+        if member=='UnregisterAdvertisement':
+            presence_control['unregistered'].append(root)
+            phone_adverts.pop(root,None)
+            invocation.return_value(v('()',()))
+            return
+        assert member=='RegisterAdvertisement',member
+        if presence_control['fail']:
+            presence_control['fail']=False
+            invocation.return_dbus_error('org.bluez.Error.NotPermitted','No advertising slots')
+            return
+        props=call(sender,root,'org.freedesktop.DBus.Properties','GetAll','(s)',(ADVERTISEMENT,))[0]
+        if BLE_PAIRING:
+            assert objects[ADAPTER]['org.bluez.Adapter1']['Alias'].unpack().endswith(' BLE')
+            assert props.pop('LocalName').endswith(' BLE'),props
+        else:
+            assert props.pop('LocalName') == 'Pilot ThinkPad',props
+        interval=props['MinInterval']
+        assert interval in (20,760),props
+        presence_control['intervals'][root]=interval
+        assert props=={'Type':'peripheral', 'SolicitUUIDs':['7905f431-b5ce-4e99-a40f-4b1e122d00d0'],
+                      'Discoverable':True, 'MinInterval':interval, 'MaxInterval':interval, 'Includes':['tx-power']},props
+        presence_control['registrations'].append(root)
+        phone_adverts[root]=(sender,root)
+        if presence_control['hold']: presence_control['held'].append(invocation)
+        else: invocation.return_value(v('()',()))
+        return
+    if interface == 'org.freedesktop.systemd1.Manager' and member == 'StopUnit':
+        assert args == ('airdrop-radio.service','replace'), args
+        radio_calls.append('service-stop')
+        call('org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','ReleaseName','(s)',('org.blueman.AirDropRadio',))
+        invocation.return_value(v('(o)',('/org/freedesktop/systemd1/job/1',)))
+        return
+    if interface == RADIO_INTERFACE:
+        if member=='ProbeMode':
+            report={'station':'lo','mode':args[0],'status':'tested','hardware':True,'card':{'go_beside_station':True},'missing':[]}
+            if '--airdrop-auto-unavailable' in sys.argv and args[0]=='concurrent':
+                report['missing']=[{'say':'Concurrent mode unavailable'}]
+            invocation.return_value(v('(s)',(json.dumps(report),)))
+        elif member=='AcquireMode':
+            radio_calls.append('acquire')
+            objects[RADIO_PATH][RADIO_INTERFACE].update(State=v('s','up'),Lease=v('t',1))
+            link={'interface':v('s','lo'),'index':v('u',1),'address':v('s','fe80::1')}
+            invocation.return_value(v('(ta{sv})',(1,link)))
+        elif member=='ShutdownIfIdle':
+            if objects[RADIO_PATH][RADIO_INTERFACE]['State'].unpack()=='idle':
+                radio_calls.append('service-stop')
+            invocation.return_value(v('()',()))
+        elif member=='Release':
+            radio_calls.append('release')
+            objects[RADIO_PATH][RADIO_INTERFACE].update(State=v('s','idle'),Lease=v('t',0))
+            invocation.return_value(v('()',()))
+        return
+    if interface == ADV_MONITOR_MANAGER:
+        root = args[0]
+        if member == "RegisterMonitor":
+            managed = call(sender,root,"org.freedesktop.DBus.ObjectManager","GetManagedObjects")[0]
+            assert len(managed) == 1, managed
+            path, interfaces = next(iter(managed.items()))
+            assert interfaces[ADV_MONITOR] == {"Type":"or_patterns","Patterns":[(0,255,[76,0,5,18])]}, interfaces
+            call(sender,path,ADV_MONITOR,"Activate")
+            air_monitor.update(owner=sender, path=path, root=root)
+        elif member == "UnregisterMonitor" and air_monitor.get("root") == root:
+            air_monitor.clear()
+        invocation.return_value(v("()",()))
+        return
+    if interface == ADVERTISING:
+        key = (sender, args[0])
+        if member == "RegisterAdvertisement":
+            props = call(sender, args[0], "org.freedesktop.DBus.Properties", "GetAll", "(s)", (ADVERTISEMENT,))[0]
+            air_attempts.append((key, props))
+            assert props["Type"] == "peripheral"
+            assert props["MinInterval"] == props["MaxInterval"] == 100
+            assert props["Timeout"] == 60
+            data = bytes(props["ManufacturerData"][0x004c])
+            assert len(data) == 20 and data[:3] == bytes([5, 18, 0x40])
+            assert data[6:10] == bytes(4) and data[10:] == bytes([3]) + bytes(9)
+            assert set(props) == {"Type", "ManufacturerData", "MinInterval", "MaxInterval", "Timeout"}
+            if air_control["fail"]:
+                air_control["fail"] = False
+                invocation.return_dbus_error("org.bluez.Error.NotPermitted", "advertising slots full")
+                return
+            def finish():
+                air_adverts[key] = props
+                invocation.return_value(v("()", ()))
+                return False
+            if air_control["hold"]:
+                air_control["held"].append(finish)
+            else:
+                finish()
+        elif member == "UnregisterAdvertisement":
+            if key not in air_adverts:
+                invocation.return_dbus_error("org.bluez.Error.DoesNotExist", "advertisement gone")
+            else:
+                air_adverts.pop(key)
+                invocation.return_value(v("()", ()))
+        return
     if (NAP or LIFECYCLE) and interface == "org.bluez.NetworkServer1":
         if member == "Register":
             assert args[0] == "nap" and args[1].startswith("btpan"), args
@@ -364,7 +509,7 @@ def method(connection, sender, path, interface, member, parameters, invocation):
         prop_set(None,None,args[0],NM + ".Connection.Active","State",v("u",4))
         invocation.return_value(v("()",()))
         return
-    if AUTOCONNECT_RETRY and path == RECENT and member == "Connect":
+    if (AUTOCONNECT_RETRY or AUTOCONNECT_PHONE) and path == RECENT and member == "Connect":
         connection_ops.append(time.monotonic())
         invocation.return_dbus_error("org.bluez.Error.Failed", "device is powered off")
         return
@@ -377,6 +522,18 @@ def method(connection, sender, path, interface, member, parameters, invocation):
             invocation.return_value(v("()", ()))
             return False
         GLib.timeout_add(800, complete)
+        return
+    if BLE_PAIRING and path == DEVICE and member == 'Pair':
+        pair_control['calls'].append(path)
+        if pair_control['busy']:
+            invocation.return_dbus_error('org.bluez.Error.InProgress','Another caller is pairing')
+        else: pair_control['held'].append(invocation)
+        return
+    if BLE_PAIRING and path == DEVICE and member == 'CancelPairing':
+        pair_control['cancelled']+=1
+        for pending in pair_control['held']: pending.return_dbus_error('org.bluez.Error.Canceled','Pairing cancelled')
+        pair_control['held'].clear()
+        invocation.return_value(v('()',()))
         return
     if ANCS and path in (ANCS_SOURCE, ANCS_DATA, ANCS_CONTROL) and interface == GATT:
         if member == "StartNotify":
@@ -392,7 +549,15 @@ def method(connection, sender, path, interface, member, parameters, invocation):
             prop_set(None, None, path, GATT, "Notifying", v("b", False))
         elif member == "WriteValue":
             data = bytes(args[0])
-            assert data[0] == 0 and data[5:] == bytes([0,1,0,1,2,0,1,3,0,8]), data
+            if data[0] == 2:
+                assert len(data)==6 and data[5] in (0,1),data
+                assert args[1]=={'type':'request'},args
+                ancs["actions"].append((int.from_bytes(data[1:5],"little"),data[5]))
+                invocation.return_value(v('()',()))
+                return
+            assert data[0] == 0 and data[5:15] == bytes([0,1,0,1,2,0,1,3,0,8]), data
+            assert list(data[15:]) in ([],[6],[7],[6,7]),data
+            ancs["requested_labels"][int.from_bytes(data[1:5],"little")]=list(data[15:])
             assert objects[ANCS_DATA][GATT]["Notifying"].unpack()
             uid = int.from_bytes(data[1:5],"little")
             ancs["requests"].append(uid)
@@ -640,6 +805,8 @@ def method(connection, sender, path, interface, member, parameters, invocation):
             GLib.timeout_add(300, delayed_notify)
             return
         result = v("(u)", (notification_id,))
+    elif member == "ShowItems":
+        result = v("()", ())
     elif member == "CloseNotification":
         notifications.pop(args[0], None)
         bus.emit_signal(None, "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "NotificationClosed", v("(uu)", (args[0], 3)))
@@ -687,6 +854,11 @@ def m(name, inputs=(), outputs=()):
 
 for name in ["org.bluez", "org.bluez.obex", "org.freedesktop.Notifications", NM, "org.blueman.Mechanism"]:
     assert call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "(su)", (name, 0))[0] == 1
+if AUTOCONNECT_PHONE:
+    assert call('org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','RequestName','(su)',('org.freedesktop.login1',0))[0]==1
+if AIRDROP:
+    assert call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "(su)", ("org.freedesktop.FileManager1", 0))[0] == 1
+    register("/org/freedesktop/FileManager1", "org.freedesktop.FileManager1", m("ShowItems", ["as", "s"]))
 if LIFECYCLE:
     watcher = "org.kde.StatusNotifierWatcher"
     assert call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
@@ -702,17 +874,24 @@ register(NM_PATH, NM, m("GetDeviceByIpIface", ["s"], ["o"]) + m("ActivateConnect
     + m("AddAndActivateConnection2",["a{sa{sv}}","o","o","a{sv}"],["o","o","a{sv}"]))
 register(NM_PATH + "/Settings", NM + ".Settings", m("ListConnections", outputs=["ao"]) + m("AddConnection", ["a{sa{sv}}"], ["o"])
     + m("AddConnectionUnsaved",["a{sa{sv}}"],["o"]))
+register('/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager', m('StopUnit',['s','s'],['o']))
 for path, interfaces in objects.items():
     for interface, props in interfaces.items():
         body = "".join(f'<property name="{name}" type="{value.get_type_string()}" access="readwrite"/>' for name, value in props.items())
         if (AMS or ANCS) and interface == "org.bluez.Adapter1":
             body += m("SetDiscoveryFilter", ["a{sv}"]) + m("StartDiscovery") + m("StopDiscovery")
         if interface == "org.bluez.Device1":
-            body += m("Connect") + m("Disconnect") + m("ConnectProfile", ["s"]) + m("DisconnectProfile", ["s"])
+            body += m("Connect") + m("Disconnect") + m("ConnectProfile", ["s"]) + m("DisconnectProfile", ["s"]) + m("Pair") + m("CancelPairing")
         if interface == GATT:
             body += m("StartNotify") + m("StopNotify") + m("WriteValue", ["ay", "a{sv}"])
         if interface == "org.bluez.NetworkServer1":
             body += m("Register", ["s", "s"]) + m("Unregister", ["s"])
+        if interface == RADIO_INTERFACE:
+            body += m("ProbeMode",["s"],["s"]) + m("AcquireMode",["u","s","s"],["t","a{sv}"]) + m("Release",["t"]) + m("ShutdownIfIdle")
+        if interface == ADV_MONITOR_MANAGER:
+            body += m("RegisterMonitor", ["o"]) + m("UnregisterMonitor", ["o"])
+        if interface == ADVERTISING:
+            body += m("RegisterAdvertisement", ["o", "a{sv}"]) + m("UnregisterAdvertisement", ["o"])
         register(path, interface, body)
 
 
@@ -728,6 +907,8 @@ def wait(predicate, message, timeout=6):
 def worker():
     process = None
     try:
+        if AIRDROP:
+            objects[RECENT]["org.bluez.Device1"].update(Name=v("s","Pilot iPhone"),Alias=v("s","Pilot iPhone"),Icon=v("s","phone"),Paired=v("b",True),Connected=v("b",True))
         snapshot = subprocess.run([sys.argv[1], "--inspect"], capture_output=True, text=True, timeout=10)
         assert snapshot.returncode == 0, snapshot.stderr
         assert f"Adapters: {2 if SEND_FILES_MENU else 1}" in snapshot.stdout
@@ -736,6 +917,97 @@ def worker():
         assert registered.wait(10), "pairing agent was not registered"
         assert (profile_cache / "current" / "index.bin").is_file(), "daemon did not compile profile database"
         assert obex_registered.wait(5), "OBEX agent was not registered"
+        if AIRDROP:
+            import ctypes, ctypes.util, json
+            x = ctypes.CDLL(ctypes.util.find_library('X11'))
+            xt = ctypes.CDLL(ctypes.util.find_library('Xtst'))
+            x.XOpenDisplay.argtypes=[ctypes.c_char_p]; x.XOpenDisplay.restype=ctypes.c_void_p
+            display=x.XOpenDisplay(None)
+            assert display
+            x.XDefaultRootWindow.argtypes=[ctypes.c_void_p]; x.XDefaultRootWindow.restype=ctypes.c_ulong
+            x.XQueryTree.argtypes=[ctypes.c_void_p,ctypes.c_ulong,ctypes.POINTER(ctypes.c_ulong),ctypes.POINTER(ctypes.c_ulong),ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),ctypes.POINTER(ctypes.c_uint)]
+            x.XFetchName.argtypes=[ctypes.c_void_p,ctypes.c_ulong,ctypes.POINTER(ctypes.c_void_p)]
+            x.XFree.argtypes=[ctypes.c_void_p]
+            x.XSetInputFocus.argtypes=[ctypes.c_void_p,ctypes.c_ulong,ctypes.c_int,ctypes.c_ulong]
+            x.XFlush.argtypes=[ctypes.c_void_p]
+            x.XKeysymToKeycode.argtypes=[ctypes.c_void_p,ctypes.c_ulong]; x.XKeysymToKeycode.restype=ctypes.c_uint
+            class Attributes(ctypes.Structure):
+                _fields_=[(n,t) for n,t in [('x',ctypes.c_int),('y',ctypes.c_int),('width',ctypes.c_int),('height',ctypes.c_int),('border_width',ctypes.c_int),('depth',ctypes.c_int),('visual',ctypes.c_void_p),('root',ctypes.c_ulong),('class_',ctypes.c_int),('bit_gravity',ctypes.c_int),('win_gravity',ctypes.c_int),('backing_store',ctypes.c_int),('backing_planes',ctypes.c_ulong),('backing_pixel',ctypes.c_ulong),('save_under',ctypes.c_int),('colormap',ctypes.c_ulong),('map_installed',ctypes.c_int),('map_state',ctypes.c_int),('all_event_masks',ctypes.c_long),('your_event_mask',ctypes.c_long),('do_not_propagate_mask',ctypes.c_long),('override_redirect',ctypes.c_int),('screen',ctypes.c_void_p)]]
+            x.XGetWindowAttributes.argtypes=[ctypes.c_void_p,ctypes.c_ulong,ctypes.POINTER(Attributes)]
+            xt.XTestFakeKeyEvent.argtypes=[ctypes.c_void_p,ctypes.c_uint,ctypes.c_int,ctypes.c_ulong]
+            def window(title):
+                def find(w):
+                    name=ctypes.c_void_p()
+                    if x.XFetchName(display,w,ctypes.byref(name)) and name.value:
+                        text=ctypes.string_at(name.value).decode(errors='replace'); x.XFree(name)
+                        attrs=Attributes()
+                        if text == title and x.XGetWindowAttributes(display,w,ctypes.byref(attrs)) and attrs.map_state==2: return w
+                    root_w=ctypes.c_ulong(); parent=ctypes.c_ulong(); children=ctypes.POINTER(ctypes.c_ulong)(); count=ctypes.c_uint()
+                    if x.XQueryTree(display,w,ctypes.byref(root_w),ctypes.byref(parent),ctypes.byref(children),ctypes.byref(count)):
+                        ids=[children[i] for i in range(count.value)]
+                        if children: x.XFree(children)
+                        for child in ids:
+                            found=find(child)
+                            if found: return found
+                return find(x.XDefaultRootWindow(display))
+            def keys(*symbols):
+                codes=[x.XKeysymToKeycode(display,s) for s in symbols]
+                for code in codes: xt.XTestFakeKeyEvent(display,code,1,0)
+                for code in reversed(codes): xt.XTestFakeKeyEvent(display,code,0,0)
+                x.XFlush(display)
+            def focus(title):
+                wait(lambda: window(title), 'dialog missing: '+title)
+                x.XSetInputFocus(display,window(title),2,0); x.XFlush(display); time.sleep(.1)
+            def row():
+                return next((r for r in call(NAME,PATH,NAME,'GetMenu')[0] if r.get('text')=='AirDrop mode'),None)
+            def phone_row():
+                return next((r for r in call(NAME,PATH,NAME,'GetMenu')[0] if r.get('text')=='Pilot iPhone'),None)
+            def send_row():
+                return next(c for c in phone_row()['submenu'] if c.get('text')=='Send _files via AirDrop…')
+            def toggle():
+                r=row(); assert r and r['sensitive'],r
+                call(NAME,PATH,NAME,'ActivateMenuItem','(ai)',([r['id']],))
+            def noticed(title):
+                return any(n[3] == title for n in notifications.values())
+            call('org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','RequestName','(su)',('org.blueman.AirDropRadio',0))
+            wait(lambda: row() and row()['sensitive'], 'radio service availability missing')
+            assert send_row()['sensitive'], 'idle AirDrop send action disabled'
+            if '--airdrop-idle' in sys.argv:
+                call('org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','RequestName','(su)',('org.freedesktop.systemd1',0))
+            if AUTO_RECEIVE:
+                wait(lambda: air_monitor, 'receive monitor missing')
+                def detect(peer):
+                    call(air_monitor['owner'], air_monitor['path'], ADV_MONITOR, 'DeviceFound', '(o)', (peer,))
+
+                prop_set(None, None, RECENT, 'org.bluez.Device1', 'Connected', v('b', False))
+                wait(lambda: not row()['sensitive'], 'AirDrop mode available without a connected phone')
+                detect(RECENT)
+                time.sleep(.2)
+                assert row()['toggle_state'] == 0 and not any(m == 'ProbeMode' for m, _ in calls)
+                prop_set(None, None, RECENT, 'org.bluez.Device1', 'Connected', v('b', True))
+                wait(lambda: row()['sensitive'], 'AirDrop mode unavailable after phone connect')
+                detect(ADAPTER + '/dev_00_00_00_00_00_01')
+                detect(DEVICE) # Connected mouse, not the iPhone.
+                time.sleep(.2)
+                assert row()['toggle_state'] == 0 and not any(m == 'ProbeMode' for m, _ in calls)
+                detect(RECENT)
+                if '--airdrop-auto-unavailable' in sys.argv:
+                    focus('Enable AirDrop?'); keys(0xff1b)
+                wait(lambda: noticed('AirDrop unavailable'), 'worker failure guidance missing')
+            else:
+                toggle()
+                wait(lambda: noticed('AirDrop failed'), 'embedded receiver startup failure missing')
+            wait(lambda: row()['toggle_state']==0, 'failed worker left mode active')
+            if '--airdrop-auto-unavailable' not in sys.argv:
+                assert 'release' in radio_calls, radio_calls
+            if '--airdrop-idle' in sys.argv:
+                wait(lambda: 'service-stop' in radio_calls, 'radio service did not stop after three minutes', timeout=190)
+            process.terminate(); process.wait(timeout=10)
+            _, stderr = process.communicate()
+            assert all(line.startswith(("AWDL link is up", "Releasing the AWDL radio", "AirDrop: Bluetooth receive trigger active")) for line in stderr.splitlines()), stderr
+            process = None
+            print('AirDrop PASS: applet-owned worker, radio lease release on receiver startup failure')
+            return
         if NAP:
             def sharing_menu():
                 return next(r for r in call(NAME,PATH,NAME,"GetMenu")[0] if r.get("text") == "Share Internet")
@@ -946,6 +1218,134 @@ def worker():
             wait(lambda: not exists(second),"AMS disable left second player")
             print("MPRIS PASS: separate phones have isolated owners, metadata, commands and lifetimes")
             return
+        if BLE_PAIRING:
+            def pairing_row():
+                return next((r for r in call(NAME,PATH,NAME,'GetMenu')[0] if r['id']==20<<8), {'sensitive':False})
+            def discoverable(): return objects[ADAPTER]['org.bluez.Adapter1']['Discoverable'].unpack()
+            def active(): return discoverable() and bool(phone_adverts)
+            def click_discoverable(): call(NAME,PATH,NAME,'ActivateMenuItem','(ai)',([20<<8],))
+            def toggle():
+                if discoverable() and active():
+                    click_discoverable()
+                else:
+                    if discoverable(): click_discoverable()
+                    wait(lambda: pairing_row()['sensitive'],'discoverability stayed disabled during name restoration')
+                    click_discoverable()
+            assert not any('Pair ANCS device' in r.get('text','') for r in call(NAME,PATH,NAME,'GetMenu')[0]),'separate BLE pairing action remained'
+            plugins=call(NAME,PATH,NAME,'QueryPlugins')[0]
+            toggle(); wait(lambda: active() and len(phone_adverts)==1,'BLE pairing did not advertise before trust')
+            assert call(NAME,PATH,NAME,'QueryPlugins')[0]==plugins,'pairing changed plugin preferences'
+            assert not pair_control['calls'],'cached ANCS objects triggered pairing'
+            assert objects[ADAPTER]['org.bluez.Adapter1']['Alias'].unpack()=='Pairing host BLE','BLE pairing name missing'
+            stranger=Gio.DBusConnection.new_for_address_sync(os.environ['DBUS_SESSION_BUS_ADDRESS'],
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,None,None)
+            stranger.emit_signal(None,DEVICE,'org.freedesktop.DBus.Properties','PropertiesChanged',
+                v('(sa{sv}as)',('org.bluez.Device1',{'Connected':v('b',True),'AddressType':v('s','random')},[])))
+            stranger.flush_sync(None); time.sleep(.2); stranger.close_sync(None)
+            assert not pair_control['calls'],'spoofed connection triggered pairing'
+            prop_set(None,None,RECENT,'org.bluez.Device1','Connected',v('b',True))
+            prop_set(None,None,DEVICE,'org.bluez.Device1','Connected',v('b',True))
+            time.sleep(.2)
+            assert not pair_control['calls'],'Classic link or non-ANCS peer triggered pairing'
+            # A new Classic-only ANCS bond must still complete its missing LE bond.
+            prop_set(None,None,DEVICE,'org.bluez.Device1','Paired',v('b',True))
+            prop_set(None,None,DEVICE,'org.bluez.Device1','Bonded',v('b',True))
+            call(NAME,PATH,NAME,'ConnectService','(os)',(RECENT,'00000000-0000-0000-0000-000000000000'))
+            prop_set(None,None,DEVICE,'org.bluez.Device1','AddressType',v('s','random'))
+            wait(lambda: len(pair_control['held'])==1,'incoming LE ANCS peer was not paired')
+            assert not any(member in ('StartNotify','ConnectProfile') for member,args in calls) and ble_link['connects']==0,'ANCS features or Classic activated before LE pairing'
+            for _ in range(5): prop_set(None,None,DEVICE,'org.bluez.Device1','UUIDs',objects[DEVICE]['org.bluez.Device1']['UUIDs'])
+            time.sleep(.2); assert len(pair_control['calls'])==1,'duplicate pairing requests'
+            toggle(); wait(lambda: not active() and not phone_adverts,'cancel leaked pairing advertisement')
+            assert pair_control['cancelled']==1 and not pair_control['held'],'owned pairing not cancelled'
+            wait(lambda: objects[ADAPTER]['org.bluez.Adapter1']['Alias'].unpack()=='Pairing host','cancel did not restore host name')
+            prop_set(None,None,DEVICE,'org.bluez.Device1','Connected',v('b',False))
+            for key in ('Paired','Bonded','Trusted'): prop_set(None,None,DEVICE,'org.bluez.Device1',key,v('b',False))
+            toggle(); wait(lambda: active() and phone_adverts,'second pairing window missing')
+            prop_set(None,None,DEVICE,'org.bluez.Device1','Connected',v('b',True))
+            wait(lambda: len(pair_control['held'])==1,'second incoming LE peer was not paired')
+            ble_link['gatt']=True
+            prop_set(None,None,DEVICE,'org.bluez.Device1','Address',v('s','01:23:45:67:89:BB'))
+            prop_set(None,None,DEVICE,'org.bluez.Device1','AddressType',v('s','public'))
+            prop_set(None,None,DEVICE,'org.bluez.Device1','Paired',v('b',True))
+            prop_set(None,None,DEVICE,'org.bluez.Device1','Bonded',v('b',True))
+            objects[DEVICE]['org.bluez.Bearer.LE1']={'Connected':v('b',True),'Paired':v('b',True),'Bonded':v('b',True)}
+            bus.emit_signal(None,'/','org.freedesktop.DBus.ObjectManager','InterfacesAdded',
+                v('(oa{sa{sv}})',(DEVICE,{'org.bluez.Bearer.LE1':objects[DEVICE]['org.bluez.Bearer.LE1']})))
+            for pending in pair_control['held']: pending.return_value(v('()',()))
+            pair_control['held'].clear()
+            wait(lambda: not active() and not phone_adverts and objects[DEVICE]['org.bluez.Device1']['Trusted'].unpack(),
+                 'pairing did not finish and trust the resolved identity')
+            wait(lambda: all(objects[p][GATT]['Notifying'].unpack() for p in (ANCS_SOURCE,ANCS_DATA,AMS_REMOTE,AMS_UPDATE)),
+                 'pairing did not release ANCS/AMS activation')
+            wait(lambda: objects[ADAPTER]['org.bluez.Adapter1']['Alias'].unpack()=='Pairing host','success did not restore host name')
+            assert not disconnected,'BLE-first pairing disconnected another device'
+            assert not any(member=='RemoveDevice' for member,args in calls),'pairing removed an existing bond'
+            assert call(NAME,PATH,NAME,'QueryPlugins')[0]==plugins,'pairing failed to preserve plugin settings'
+            # Another caller's pairing must survive cancelling our observation window.
+            prop_set(None,None,DEVICE,'org.bluez.Device1','Connected',v('b',False))
+            for key in ('Paired','Bonded','Trusted'): prop_set(None,None,DEVICE,'org.bluez.Device1',key,v('b',False))
+            prop_set(None,None,DEVICE,'org.bluez.Device1','AddressType',v('s','random'))
+            toggle(); wait(lambda: active() and phone_adverts,'busy-pair window missing')
+            pair_control['busy']=True
+            prop_set(None,None,DEVICE,'org.bluez.Device1','Connected',v('b',True))
+            wait(lambda: len(pair_control['calls'])==3,'busy pairing not observed')
+            time.sleep(.2); toggle(); wait(lambda: not active() and not phone_adverts,'busy-pair cancellation leaked')
+            assert pair_control['cancelled']==1,'another caller pairing was cancelled'
+            pair_control['busy']=False
+            prop_set(None,None,DEVICE,'org.bluez.Device1','Connected',v('b',False))
+            toggle(); wait(lambda: active() and phone_adverts,'user-rename test window missing')
+            prop_set(None,None,ADAPTER,'org.bluez.Adapter1','Alias',v('s','User chosen name'))
+            toggle(); wait(lambda: not active() and not phone_adverts,'rename window did not close')
+            wait(lambda: pairing_row()['sensitive'],'user rename restoration did not finish')
+            assert objects[ADAPTER]['org.bluez.Adapter1']['Alias'].unpack()=='User chosen name','pairing overwrote user name change'
+            prop_set(None,None,ADAPTER,'org.bluez.Adapter1','Alias',v('s','Pairing host'))
+            toggle(); wait(lambda: active() and phone_adverts,'power test window missing')
+            prop_set(None,None,ADAPTER,'org.bluez.Adapter1','Powered',v('b',False))
+            wait(lambda: not active() and not phone_adverts,'power loss leaked BLE pairing')
+            prop_set(None,None,ADAPTER,'org.bluez.Adapter1','Discoverable',v('b',False))
+            prop_set(None,None,ADAPTER,'org.bluez.Adapter1','Powered',v('b',True))
+            toggle(); wait(lambda: active() and phone_adverts,'owner-loss test window missing')
+            call('org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','ReleaseName','(s)',('org.bluez',))
+            wait(lambda: not active() and not phone_adverts,'BlueZ loss leaked pairing window')
+            call('org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','RequestName','(su)',('org.bluez',0))
+            wait(lambda: active(),'discoverable adapter did not resume BLE pairing after BlueZ restart')
+            toggle(); wait(lambda: not active() and not phone_adverts,'resumed pairing window did not close')
+            presence_control['fail']=True
+            toggle(); wait(lambda: not presence_control['fail'] and not active() and not phone_adverts,'failed registration leaked BLE pairing')
+            # Another Bluetooth UI can start the same normal discoverability flow.
+            prop_set(None,None,ADAPTER,'org.bluez.Adapter1','Discoverable',v('b',False))
+            wait(lambda: pairing_row()['sensitive'],'name restoration after failed advertisement did not finish')
+            prop_set(None,None,ADAPTER,'org.bluez.Adapter1','Discoverable',v('b',True))
+            wait(lambda: active(),'external discoverability did not enable BLE-first pairing')
+            toggle(); wait(lambda: not active() and not phone_adverts,'external discoverability did not stop')
+            presence_control['hold']=True
+            toggle(); wait(lambda: presence_control['held'],'late-registration test did not hold')
+            held_root=presence_control['registrations'][-1]
+            toggle(); wait(lambda: not active(),'cancel did not close registration window')
+            presence_control['hold']=False
+            toggle(); wait(lambda: active() and len(phone_adverts)==2,'replacement pairing window missing')
+            for pending in presence_control['held']: pending.return_value(v('()',()))
+            presence_control['held'].clear()
+            wait(lambda: held_root in presence_control['unregistered'] and len(phone_adverts)==1,'late registration leaked')
+            assert active(),'old registration cancelled the replacement pairing window'
+            toggle(); wait(lambda: not active() and not phone_adverts,'replacement window did not cancel')
+            toggle(); wait(lambda: active() and phone_adverts,'release test window missing')
+            owner,advert=next(iter(phone_adverts.values()))
+            # BlueZ releases its controller instance before calling Release.
+            phone_adverts.pop(advert)
+            call(owner,advert,ADVERTISEMENT,'Release')
+            wait(lambda: not active(),'BlueZ release left pairing window open')
+            toggle(); wait(lambda: active() and phone_adverts,'shutdown test window missing')
+            prop_set(None,None,DEVICE,'org.bluez.Device1','Connected',v('b',True))
+            wait(lambda: len(pair_control['held'])==1,'shutdown pairing request missing')
+            process.terminate(); assert process.wait(timeout=5)==0
+            _,stderr=process.communicate(); process=None
+            assert not phone_adverts and pair_control['cancelled']==2,'shutdown leaked advertisement or pending pairing'
+            assert objects[ADAPTER]['org.bluez.Adapter1']['Alias'].unpack()=='Pairing host','shutdown leaked BLE host name'
+            assert 'panicked' not in stderr,stderr
+            print('BLE PAIRING PASS: normal discoverability, untrusted incoming ANCS peer, LE verification, spoof/cached rejection, one Pair request, feature suppression/restoration, trust after identity resolution, own/foreign cancellation, registration failure/release, BlueZ/power loss and shutdown cleanup')
+            return
         if ANCS:
             phone_name = objects[DEVICE]["org.bluez.Device1"]["Alias"].unpack()
             def children():
@@ -972,6 +1372,19 @@ def worker():
             ancs["fail"] = False
             retry()
             wait(ready,"ANCS subscription setup failed")
+            # BlueZ translates Service Changed into GATT interface removal/recreation.
+            before_connects = ble_link["connects"]
+            service = objects[ANCS_SERVICE].pop("org.bluez.GattService1")
+            bus.emit_signal(None,"/","org.freedesktop.DBus.ObjectManager","InterfacesRemoved",
+                v("(oas)",(ANCS_SERVICE,["org.bluez.GattService1"])))
+            wait(lambda: not any(objects[p][GATT]["Notifying"].unpack() for p in (ANCS_SOURCE,ANCS_DATA)),
+                 "ANCS service removal left subscriptions")
+            objects[ANCS_SERVICE]["org.bluez.GattService1"] = service
+            bus.emit_signal(None,"/","org.freedesktop.DBus.ObjectManager","InterfacesAdded",
+                v("(oa{sa{sv}})",(ANCS_SERVICE,objects[ANCS_SERVICE])))
+            wait(ready,"ANCS service republication did not restore subscriptions")
+            assert ble_link["connects"] == before_connects,"ANCS service change reconnected the device"
+            assert ancs["subscriptions"][-2:] == [ANCS_DATA,ANCS_SOURCE]
             assert ancs["subscriptions"][:2] == [ANCS_DATA,ANCS_SOURCE], "Source subscribed before Data"
             ancs_event(0,42)
             wait(lambda: len(mirrored()) == 1,"notification was not mirrored")
@@ -992,11 +1405,59 @@ def worker():
             ancs_event(1,42)
             time.sleep(.2)
             assert not mirrored() and len(ancs["requests"]) == before, "dismissed notification reappeared"
-            ancs_event(0,43,flags=4)
-            wait(lambda: len(mirrored()) == 1,"pre-existing notification missing")
-            assert next(iter(mirrored().values()))[6]["suppress-sound"]
+            before=len(ancs['requests'])
+            for flags in (4, 0x15, 0x1c):
+                ancs_event(0,43,flags=flags)
+            time.sleep(.2)
+            assert not mirrored() and len(ancs['requests'])==before,'backlog with action flags was redisplayed or fetched'
+            ancs_event(1,43,flags=4)
+            wait(lambda: len(mirrored()) == 1,'live update of skipped backlog was lost')
             ancs_event(2,43)
             wait(lambda: not mirrored(),"removed event did not close notification")
+            def invoke(id,key,connection=bus):
+                connection.emit_signal(None,'/org/freedesktop/Notifications','org.freedesktop.Notifications','ActionInvoked',v('(us)',(id,key)))
+            def with_actions(uid,flags,labels):
+                ancs_event(0,uid,flags=flags)
+                wait(lambda: any(n[3]==f'Notice {uid}' for n in mirrored().values()),'action notification missing')
+                id,n=next((i,n) for i,n in mirrored().items() if n[3]==f'Notice {uid}')
+                assert n[5][1::2]==labels,n
+                return id,n[5][::2]
+            action_id,keys=with_actions(60,24,['Open','Dismiss'])
+            assert ancs['requested_labels'][60]==[6,7]
+            stranger=Gio.DBusConnection.new_for_address_sync(os.environ['DBUS_SESSION_BUS_ADDRESS'],
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT|Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,None,None)
+            invoke(action_id,keys[0],stranger); stranger.flush_sync(None)
+            time.sleep(.1)
+            assert not ancs['actions'],'another bus client invoked a phone action'
+            stranger.close_sync(None)
+            invoke(action_id,'default'); invoke(action_id,'invalid')
+            time.sleep(.1)
+            assert not ancs['actions'],'unadvertised action executed'
+            invoke(action_id,keys[0]); invoke(action_id,keys[0]); invoke(action_id,keys[1])
+            # Notification servers may close the popup immediately after emitting its action.
+            notifications.pop(action_id)
+            bus.emit_signal(None,'/org/freedesktop/Notifications','org.freedesktop.Notifications','NotificationClosed',v('(uu)',(action_id,2)))
+            wait(lambda: ancs['actions']==[(60,0)],'positive action was lost or duplicated')
+            time.sleep(.1); assert ancs['actions']==[(60,0)]
+            action_id,keys=with_actions(61,16,['Dismiss'])
+            invoke(action_id,keys[0])
+            wait(lambda: ancs['actions']==[(60,0),(61,1)],'negative-only action mapping failed')
+            ancs_event(2,61); wait(lambda: not mirrored(),'action notification removal failed')
+            action_id,old_keys=with_actions(62,8,['Open'])
+            ancs['labels']=('Answer','Reject')
+            ancs_event(1,62,flags=24)
+            wait(lambda: mirrored()[action_id][5][1::2]==['Answer','Reject'],'updated labels were not displayed')
+            invoke(action_id,old_keys[0])
+            time.sleep(.1); assert len(ancs['actions'])==2,'stale updated button executed'
+            keys=mirrored()[action_id][5][::2]
+            ancs_event(2,62); wait(lambda: not mirrored(),'removal left buttons')
+            invoke(action_id,keys[0]); time.sleep(.1)
+            assert len(ancs['actions'])==2,'removed notification action executed'
+            ancs['labels']=('','Dismiss')
+            action_id,keys=with_actions(63,24,['Dismiss'])
+            invoke(action_id,keys[0]); wait(lambda: ancs['actions'][-1]==(63,1),'empty positive label changed negative mapping')
+            ancs_event(2,63); wait(lambda: not mirrored(),'empty-label notification removal failed')
+            ancs['labels']=('Open','Dismiss')
             # Removed while an attribute request is in flight: never display stale contents.
             ancs["hold"] = True
             ancs_event(0,44)
@@ -1029,11 +1490,21 @@ def worker():
             wait(lambda: not objects[ANCS_SOURCE][GATT]["Notifying"].unpack(),"plugin disable leaked subscription")
             call(NAME,PATH,NAME,"SetPluginConfig","(sb)",("ANCS",True))
             wait(ready,"plugin re-enable failed")
-            ancs_event(0,48)
-            wait(lambda: len(mirrored()) == 1,"new session did not accept notifications")
+            stale_id,stale_keys=with_actions(48,8,['Open'])
             disconnect()
+            before_actions=len(ancs['actions'])
+            invoke(stale_id,stale_keys[0]); time.sleep(.1)
+            assert len(ancs['actions'])==before_actions,'disconnected session action executed'
             prop_set(None,None,DEVICE,"org.bluez.Device1","Connected",v("b",True))
             wait(ready,"reconnect did not restore ANCS")
+            before=len(ancs['requests'])
+            ancs_event(0,48,flags=0x15)
+            ancs_event(0,64,flags=0x1c)
+            time.sleep(.2)
+            assert not mirrored() and len(ancs['requests'])==before,'reconnect replayed backlog with action flags'
+            ancs_event(0,42)
+            wait(lambda: len(mirrored())==1,'fresh notification with a reused session UID was lost')
+            ancs_event(2,42); wait(lambda: not mirrored(),'fresh notification removal failed')
             # A timeout poisons this response stream until an explicit retry.
             ancs["drop"] = True
             ancs_event(0,49)
@@ -1060,7 +1531,7 @@ def worker():
             assert len(ancs["requests"]) == before
             assert not disconnected, "BLE activation disconnected an audio link"
             assert ble_link["scan_owner"] is None, "discovery leaked after ANCS recovery"
-            print("ANCS PASS: authorization retry, fragmented content, escaped markup, replacement, dismissal, removal races, malformed response, disable/reconnect and query cancellation")
+            print("ANCS PASS: replay suppression including action flags, labels and positive/negative actions, spoof/stale/duplicate rejection, authorization retry, fragmented content, replacement, dismissal, removal races, malformed response, disable/reconnect and query cancellation")
             return
         if AMS:
             phone_name = objects[DEVICE]["org.bluez.Device1"]["Alias"].unpack()
@@ -1093,6 +1564,19 @@ def worker():
                 index = next(i for i,r in enumerate(row["submenu"]) if r.get("text") == "Retry Apple Media Service")
                 call(NAME,PATH,NAME,"ActivateMenuItem","(ai)",([row["id"],index],))
             wait(lambda: props().get("Metadata",{}).get("xesam:title") == "Test track", "MPRIS player or metadata missing")
+            before_connects = ble_link["connects"]
+            service = objects[AMS_SERVICE].pop("org.bluez.GattService1")
+            bus.emit_signal(None,"/","org.freedesktop.DBus.ObjectManager","InterfacesRemoved",
+                v("(oas)",(AMS_SERVICE,["org.bluez.GattService1"])))
+            wait(lambda: not exists() and len(ams_stops)==2,"AMS service removal left player or subscriptions")
+            objects[AMS_SERVICE]["org.bluez.GattService1"] = service
+            bus.emit_signal(None,"/","org.freedesktop.DBus.ObjectManager","InterfacesAdded",
+                v("(oa{sa{sv}})",(AMS_SERVICE,objects[AMS_SERVICE])))
+            wait(lambda: props().get("Metadata",{}).get("xesam:title") == "Test track"
+                 and all(objects[p][GATT]["Notifying"].unpack() for p in (AMS_REMOTE,AMS_UPDATE)),
+                 "AMS service republication did not restore player and subscriptions")
+            assert ble_link["connects"] == before_connects,"AMS service change reconnected the device"
+            ams_stops.clear()
             assert root_props()["Identity"] == phone_name
             assert not root_props()["CanRaise"] and not root_props()["CanQuit"]
             assert not any(r.get("text") in ("Play","Pause","Next track","Volume down") for r in children()), "duplicate MPRIS controls remained"
@@ -1497,6 +1981,117 @@ def worker():
             assert not call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
                 "NameHasOwner", "(s)", (NAME,))[0]
             print("PASS: NAP hotplug, single-process SNI actions/state/exit, GTK fallback, panel restart")
+            return
+        if AUTOCONNECT_PHONE:
+            wait(lambda: len(phone_adverts)==1,'ANCS solicitation did not register')
+            original_root=next(iter(phone_adverts))
+            prop_set(None,None,RECENT,'org.bluez.Device1','Connected',v('b',True))
+            def device_row(alias):
+                return next((r for r in call(NAME,PATH,NAME,'GetMenu')[0] if r.get('text')==alias),None)
+            def auto_row(alias):
+                row=device_row(alias)
+                return next((c for c in row.get('submenu',[]) if c.get('text')=='_Auto-connect'),None) if row else None
+            def toggle_auto(alias):
+                row=device_row(alias)
+                index=next(i for i,c in enumerate(row['submenu']) if c.get('text')=='_Auto-connect')
+                call(NAME,PATH,NAME,'ActivateMenuItem','(ai)',([row['id'],index],))
+            wait(lambda: auto_row('Offline device') is not None,'paired iPhone has no auto-connect checkbox')
+            assert auto_row('Offline device')['toggle_state']==1
+            prop_set(None,None,RECENT,'org.bluez.Device1','Trusted',v('b',False))
+            toggle_auto('Offline device')
+            wait(lambda: auto_row('Offline device')['toggle_state']==0 and original_root in presence_control['unregistered'],'checkbox did not disable auto-connect')
+            assert auto_row('Logi M650') is None,'BLE HID device exposed redundant auto-connect checkbox'
+            assert auto_row('Test mouse')['toggle_state']==1,'iPhone toggle erased another device selection'
+            wait(lambda: not auto_row('Offline device')['sensitive'],'untrusted iPhone could enable auto-connect')
+            prop_set(None,None,RECENT,'org.bluez.Device1','Trusted',v('b',True))
+            wait(lambda: auto_row('Offline device')['sensitive'],'trusting phone did not enable checkbox')
+            toggle_auto('Offline device')
+            wait(lambda: auto_row('Offline device')['toggle_state']==1 and len(phone_adverts)==1,'checkbox path-format setting did not register solicitation')
+            prop_set(None,None,RECENT,'org.bluez.Device1','Connected',v('b',False))
+            wait(lambda: device_row('Offline device') is None,'auto-connect checkbox kept disconnected phone in active menu')
+            owner,advert=next(iter(phone_adverts.values()))
+            assert not connection_ops,'iPhone dialled while awaiting an incoming connection'
+            stranger=Gio.DBusConnection.new_for_address_sync(os.environ['DBUS_SESSION_BUS_ADDRESS'],
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,None,None)
+            try:
+                stranger.call_sync(owner,advert,ADVERTISEMENT,'Release',v('()',()),None,Gio.DBusCallFlags.NONE,5000,None)
+                raise AssertionError('untrusted caller released advertisement')
+            except GLib.Error as error:
+                assert 'Only BlueZ' in str(error),error
+            resume_root=next(iter(phone_adverts))
+            stranger.emit_signal(None,'/org/freedesktop/login1','org.freedesktop.login1.Manager','PrepareForSleep',v('(b)',(False,)))
+            stranger.emit_signal(None,RECENT,'org.freedesktop.DBus.Properties','PropertiesChanged',v('(sa{sv}as)',('org.bluez.Device1',{'RSSI':v('n',-50)},[])))
+            stranger.flush_sync(None)
+            time.sleep(.1)
+            assert next(iter(phone_adverts))==resume_root,'untrusted sender rearmed advertising'
+            stranger.close_sync(None)
+            def sleeping(state):
+                bus.emit_signal(None,'/org/freedesktop/login1','org.freedesktop.login1.Manager','PrepareForSleep',v('(b)',(state,)))
+            sleeping(True)
+            time.sleep(.1)
+            assert next(iter(phone_adverts))==resume_root,'suspend preparation rearmed advertising'
+            # Controller state may be lost without any Powered/ActiveInstances property change.
+            sleeping(False)
+            wait(lambda: resume_root in presence_control['unregistered'] and len(phone_adverts)==1
+                 and next(iter(phone_adverts))!=resume_root,'resume did not replace stale advertising')
+            # An incoming known-phone link must not provoke a competing outbound dial.
+            prop_set(None,None,RECENT,'org.bluez.Device1','Connected',v('b',True))
+            wait(lambda: device_row('Offline device') is not None,'incoming phone did not appear')
+            prop_set(None,None,RECENT,'org.bluez.Device1','Connected',v('b',False))
+            prop_set(None,None,RECENT,'org.bluez.Device1','RSSI',v('n',127))
+            fast_root=next(iter(phone_adverts))
+            assert presence_control['intervals'][fast_root]==20,'initial advertising was not fast'
+            time.sleep(32)
+            assert not connection_ops,'iPhone was polled or dialled alongside solicitation'
+            assert len(phone_adverts)==1,'solicitation disappeared on incoming link or disconnect'
+            slow_root=next(iter(phone_adverts))
+            assert fast_root in presence_control['unregistered'] and presence_control['intervals'][slow_root]==760,'advertising did not switch to Apple slow interval'
+            for _ in range(5):
+                bus.emit_signal(None,RECENT,'org.freedesktop.DBus.Properties','PropertiesChanged',v('(sa{sv}as)',('org.bluez.Device1',{'RSSI':v('n',-50)},[])))
+            sleeping(False)
+            wait(lambda: slow_root in presence_control['unregistered'] and len(phone_adverts)==1
+                 and presence_control['intervals'][next(iter(phone_adverts))]==20,'resume did not restart fast advertising')
+            root=next(iter(phone_adverts))
+            call(NAME,PATH,NAME,'SetPluginConfig','(sb)',('AutoConnect',False))
+            wait(lambda: root in presence_control['unregistered'],'disabling auto-connect leaked solicitation')
+            sleeping(False)
+            time.sleep(.1)
+            assert not phone_adverts,'resume enabled disabled auto-connect'
+            presence_control['hold']=True
+            call(NAME,PATH,NAME,'SetPluginConfig','(sb)',('AutoConnect',True))
+            wait(lambda: presence_control['held'],'registration was not held')
+            held_root=presence_control['registrations'][-1]
+            call(NAME,PATH,NAME,'SetPluginConfig','(sb)',('AutoConnect',False))
+            for invocation in presence_control['held']: invocation.return_value(v('()',()))
+            presence_control['held'].clear(); presence_control['hold']=False
+            wait(lambda: held_root in presence_control['unregistered'],'late registration leaked solicitation')
+            call(NAME,PATH,NAME,'SetPluginConfig','(sb)',('AutoConnect',True))
+            wait(lambda: len(phone_adverts)==1,'solicitation did not return')
+            previous_root=next(iter(phone_adverts))
+            call('org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','ReleaseName','(s)',('org.bluez',))
+            wait(lambda: previous_root in presence_control['unregistered'],'BlueZ loss left solicitation registered')
+            call('org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','RequestName','(su)',('org.bluez',0))
+            wait(lambda: len(phone_adverts)==1,'BlueZ restart did not restore solicitation')
+            assert next(iter(phone_adverts))!=previous_root,'advertisement generation reused stale root'
+            powered_root=next(iter(phone_adverts))
+            prop_set(None,None,ADAPTER,'org.bluez.Adapter1','Powered',v('b',False))
+            wait(lambda: powered_root in presence_control['unregistered'],'power off leaked solicitation')
+            prop_set(None,None,ADAPTER,'org.bluez.Adapter1','Powered',v('b',True))
+            wait(lambda: len(phone_adverts)==1,'power on did not register solicitation')
+            missing_root=next(iter(phone_adverts))
+            del objects[ADAPTER][ADVERTISING]
+            bus.emit_signal(None,'/','org.freedesktop.DBus.ObjectManager','InterfacesRemoved',v('(oas)',(ADAPTER,[ADVERTISING])))
+            wait(lambda: missing_root in presence_control['unregistered'],'manager removal leaked solicitation')
+            call(NAME,PATH,NAME,'SetPluginConfig','(sb)',('AutoConnect',False))
+            wait(lambda: not phone_adverts,'advertisement remained after disabling')
+            process.terminate(); assert process.wait(timeout=5)==0
+            _,stderr=process.communicate(); process=None
+            lines=stderr.strip().splitlines()
+            assert 'iPhone auto-connect: LE advertising is unavailable on /org/bluez/hci0; no polling fallback.' in lines,stderr
+            assert any(line.startswith('iPhone auto-connect: ANCS solicitation registered ') for line in lines),stderr
+            assert not any('SDP' in line for line in lines),stderr
+            assert all(line.startswith('iPhone auto-connect: ') for line in lines),stderr
+            print('PASS: iPhone ANCS solicitation, checkbox/trust, caller checks, Apple fast/slow advertising, no SDP fallback, suspend/resume and plugin/BlueZ/power lifecycle, late registration cleanup, unavailable API')
             return
         if AUTOCONNECT_RETRY:
             wait(lambda: len(connection_ops) == 1, "first automatic connection missing", timeout=36)

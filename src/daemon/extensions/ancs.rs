@@ -28,6 +28,7 @@ struct Entry {
     revision: Rc<()>,
     identity: Rc<()>,
     desktop: Option<Desktop>,
+    actions: BTreeMap<String, u8>,
     dismissed: bool,
 }
 
@@ -77,14 +78,15 @@ impl Phone {
                 title: "iPhone notification".into(),
                 subtitle: String::new(),
                 message: "Notification details are unavailable on this device.".into(),
+                actions: Default::default(),
             });
         };
-        *self.decoder.borrow_mut() = Some(Decoder::new(event.uid));
+        *self.decoder.borrow_mut() = Some(Decoder::new(event.uid, event.flags));
         let result = data
             .query(
                 bus,
                 0,
-                &request(event.uid),
+                &request(event.uid, event.flags),
                 Duration::from_secs(5),
                 "ANCS attribute request timed out",
             )
@@ -151,12 +153,87 @@ impl App {
                                 .is_some_and(|desktop| desktop.owner == sender && desktop.id == id)
                             {
                                 entry.desktop = None;
+                                entry.actions.clear();
                                 if reason == 2 {
                                     entry.dismissed = true;
                                 }
                             }
                         }
                     }
+                });
+            },
+        );
+        self.session.signal_subscribe(
+            Some(NOTIFICATIONS),
+            Some(NOTIFICATIONS),
+            Some("ActionInvoked"),
+            Some(NOTIFICATION_PATH),
+            None,
+            gio::DBusSignalFlags::NONE,
+            |_, sender, _, _, _, args| {
+                let Some((id, key)) = args.get::<(u32, String)>() else {
+                    return;
+                };
+                with_app(|app| {
+                    if !app.enabled("ANCS") {
+                        return;
+                    }
+                    let selected =
+                        app.extensions
+                            .ancs
+                            .sessions
+                            .borrow()
+                            .values()
+                            .find_map(|phone| {
+                                if !phone.alive.get() || phone.data.is_none() {
+                                    return None;
+                                }
+                                phone
+                                    .entries
+                                    .borrow_mut()
+                                    .iter_mut()
+                                    .find_map(|(&uid, entry)| {
+                                        let matches = entry
+                                            .desktop
+                                            .as_ref()
+                                            .is_some_and(|d| d.owner == sender && d.id == id);
+                                        if !matches || entry.dismissed {
+                                            return None;
+                                        }
+                                        let action = *entry.actions.get(&key)?;
+                                        // A click consumes both buttons, preventing duplicate remote actions.
+                                        entry.actions.clear();
+                                        Some((phone.clone(), uid, entry.revision.clone(), action))
+                                    })
+                            });
+                    let Some((phone, uid, revision, action)) = selected else {
+                        return;
+                    };
+                    let app = app.clone();
+                    spawn(async move {
+                        let Some(data) = phone.data.as_ref() else {
+                            return Ok(());
+                        };
+                        let current = phone.entries.borrow().get(&uid).is_some_and(|entry| {
+                            Rc::ptr_eq(&entry.revision, &revision)
+                                && entry.event.flags & (8 << action) != 0
+                        });
+                        // Closing the desktop popup after its click must not cancel the action.
+                        if !app.enabled("ANCS")
+                            || !phone.alive.get()
+                            || !current
+                            || *app.bluez_owner.borrow() != data.owner
+                        {
+                            return Ok(());
+                        }
+                        let mut command = vec![2];
+                        command.extend(uid.to_le_bytes());
+                        command.push(action);
+                        if let Err(error) = data.write(&app.system, &command).await {
+                            app.report(format!("iPhone notification action failed: {error}"));
+                        }
+                        Ok(())
+                    });
                 });
             },
         );
@@ -187,6 +264,9 @@ impl App {
                     || get::<bool>(props, "Blocked")
                     || !(get::<bool>(props, "Paired") || get::<bool>(props, "Trusted"))
                 {
+                    continue;
+                }
+                if self.ble_pairing_blocks(device.as_str(), props) {
                     continue;
                 }
                 let mut source = None;
@@ -401,6 +481,15 @@ impl App {
                 .map(|s| glib::markup_escape_text(&s).to_string())
                 .collect::<Vec<_>>()
                 .join("\n");
+            let mut actions = BTreeMap::new();
+            let mut buttons = Vec::new();
+            for (action, label) in attributes.actions.into_iter().enumerate() {
+                if !label.trim().is_empty() {
+                    let key = glib::uuid_string_random().to_string();
+                    actions.insert(key.clone(), action as u8);
+                    buttons.extend([key, label]);
+                }
+            }
             phone.closed_during_notify.borrow_mut().clear();
             *phone.notifying_owner.borrow_mut() = Some(owner.clone());
             let result = call(
@@ -415,7 +504,7 @@ impl App {
                     "phone",
                     title,
                     body,
-                    Vec::<String>::new(),
+                    buttons,
                     HashMap::from([
                         ("transient", true.to_variant()),
                         (
@@ -454,6 +543,9 @@ impl App {
                 }
                 if closed.is_none() {
                     entry.desktop = Some(desktop);
+                    if Rc::ptr_eq(&entry.revision, &revision) {
+                        entry.actions = actions;
+                    }
                 }
             } else if closed.is_none() {
                 close(&self.session, desktop).await;
@@ -513,6 +605,10 @@ impl App {
                 }
                 continue;
             }
+            // An action flag (including dismiss-only) does not make the replay new.
+            if event.kind == 0 && event.flags & 4 != 0 {
+                continue;
+            }
             {
                 let mut entries = phone.entries.borrow_mut();
                 if !entries.contains_key(&event.uid) && entries.len() >= MAX_NOTIFICATIONS {
@@ -523,9 +619,11 @@ impl App {
                     revision: Rc::new(()),
                     identity: Rc::new(()),
                     desktop: None,
+                    actions: BTreeMap::new(),
                     dismissed: false,
                 });
                 entry.event = event;
+                entry.actions.clear();
                 entry.revision = Rc::new(());
                 if !entry.dismissed {
                     phone.pending.borrow_mut().insert(event.uid);

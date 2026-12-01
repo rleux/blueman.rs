@@ -327,6 +327,49 @@ impl Connections {
         self.run(app, path, Operation::Disconnect(uuid, port)).await
     }
 
+    pub fn autoconnect_enabled(&self, app: &App, props: &Properties) -> bool {
+        let target = get::<String>(props, "Address");
+        app.config("autoconnect")
+            .value("services", Vec::<(String, String)>::new())
+            .iter()
+            .any(|(device, uuid)| {
+                address(device).is_some_and(|a| a.eq_ignore_ascii_case(&target))
+                    && uuid.eq_ignore_ascii_case(ALL_PROFILES)
+            })
+    }
+
+    pub fn set_autoconnect(&self, app: &Rc<App>, path: &str, enabled: bool) -> Result<()> {
+        if !app.enabled("AutoConnect") {
+            return Err("Auto-connect plugin is disabled".into());
+        }
+        let props = app
+            .properties(path, DEVICE)
+            .ok_or("Bluetooth device is unavailable")?;
+        if !get::<bool>(&props, "Paired") {
+            return Err("Pair this device first".into());
+        }
+        if enabled && is_iphone(&props) && !get::<bool>(&props, "Trusted") {
+            return Err("Trust the iPhone first to enable automatic connections".into());
+        }
+        let target = get::<String>(&props, "Address");
+        let mut services = app
+            .config("autoconnect")
+            .value("services", Vec::<(String, String)>::new());
+        services.retain(|(device, uuid)| {
+            !(address(device).is_some_and(|a| a.eq_ignore_ascii_case(&target))
+                && uuid.eq_ignore_ascii_case(ALL_PROFILES))
+        });
+        // Use the path format expected by the original Blueman settings window.
+        if enabled {
+            services.push((path.into(), ALL_PROFILES.into()));
+        }
+        app.config("autoconnect")
+            .set("services", &services.to_variant())?;
+        app.update_autoconnect();
+        app.refresh();
+        Ok(())
+    }
+
     pub fn update_autoconnect(&self, app: &Rc<App>) {
         let services = app
             .config("autoconnect")
@@ -392,6 +435,7 @@ impl Connections {
             .filter_map(|(path, device)| {
                 let props = app.properties(path, DEVICE)?;
                 if get::<bool>(&props, "Connected")
+                    || is_iphone(&props)
                     || get::<bool>(&props, "Blocked")
                     || !app.autoconnect_allowed(path, &props)
                 {
@@ -436,6 +480,7 @@ impl Connections {
                 continue;
             };
             if get::<bool>(&props, "Connected")
+                || is_iphone(&props)
                 || get::<bool>(&props, "Blocked")
                 || !app.autoconnect_allowed(&path, &props)
             {
@@ -519,9 +564,10 @@ impl Connections {
                 *retry = Retry::new(now, Duration::from_secs(self.interval.get().into()));
             }
         }
-        if changed.contains_key("RSSI")
+        if (changed.contains_key("RSSI")
             || changed.contains_key("ManufacturerData")
-            || changed.contains_key("ServiceData")
+            || changed.contains_key("ServiceData"))
+            && !app.properties(path, DEVICE).is_some_and(|p| is_iphone(&p))
         {
             for retry in device.borrow_mut().retries.values_mut() {
                 retry.seen(now);
@@ -622,6 +668,9 @@ impl Connections {
         let device = app
             .properties(path, DEVICE)
             .ok_or("unknown Bluetooth device")?;
+        if matches!(operation, Operation::Connect(_)) && app.ble_pairing_blocks(path, &device) {
+            return Err("Wait for BLE pairing to finish".into());
+        }
         match operation {
             Operation::Connect(uuid) => match short_uuid(uuid) {
                 Some(0x1115..=0x1117) if app.enabled("NMPANSupport") => {

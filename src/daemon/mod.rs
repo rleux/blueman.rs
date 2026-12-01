@@ -1,4 +1,8 @@
 mod agent;
+mod airdrop;
+mod autoconnect_advert;
+mod ble_pairing;
+mod bluez_cache;
 mod connection;
 mod dbus;
 mod edifier;
@@ -48,6 +52,7 @@ pub const PLUGINS: &[&str] = &[
     "Edifier",
     "Logitech",
     "AirPods",
+    "AirDrop",
     "AMS",
     "ANCS",
 ];
@@ -108,6 +113,7 @@ pub struct App {
     application: gio::Application,
     loop_: glib::MainLoop,
     objects: RefCell<Objects>,
+    cache_ordering: RefCell<bluez_cache::Ordering>,
     bluez_owner: RefCell<String>,
     settings: BTreeMap<&'static str, Settings>,
     enabled: RefCell<BTreeSet<String>>,
@@ -118,11 +124,16 @@ pub struct App {
     rfkill_monitor: RefCell<Option<gio::FileMonitor>>,
     timers: RefCell<HashMap<&'static str, glib::SourceId>>,
     connections: connection::Connections,
+    autoconnect_adverts: autoconnect_advert::Advertisements,
+    ble_pairing: RefCell<Option<Rc<ble_pairing::Pairing>>>,
+    ble_pairing_alias: RefCell<Option<Rc<ble_pairing::Alias>>>,
+    ble_pairing_seen: RefCell<BTreeSet<(String, String)>>,
     agent: agent::Agent,
     transfer: transfer::Transfers,
     serial: serial::Serial,
     extensions: extensions::Extensions,
     sharing: network::sharing::Sharing,
+    airdrop: airdrop::AirDrop,
     inhibition: Cell<u32>,
     plugin_window: RefCell<Option<gtk::Window>>,
     tray: RefCell<Option<crate::tray::Tray>>,
@@ -242,6 +253,7 @@ impl App {
     }
 
     fn refresh(self: &Rc<Self>) {
+        self.update_airdrop();
         let next = self.render();
         let previous = self.view.replace(next.clone());
         self.update_tray(&next, &previous);
@@ -338,6 +350,12 @@ impl App {
                             if let Some((path, interfaces)) =
                                 args.get::<(glib::variant::ObjectPath, Interfaces)>()
                             {
+                                app.cache_ordering
+                                    .borrow_mut()
+                                    .record(bluez_cache::Change::Added(
+                                        path.to_string(),
+                                        interfaces.clone(),
+                                    ));
                                 let seen = interfaces.get(DEVICE).cloned();
                                 app.objects
                                     .borrow_mut()
@@ -347,6 +365,7 @@ impl App {
                                 app.update_autoconnect();
                                 if let Some(props) = seen {
                                     app.connections.observed(&app, path.as_str(), &props);
+                                    app.observe_ble_pairing(path.as_str(), &props);
                                 }
                             }
                         }
@@ -354,6 +373,12 @@ impl App {
                             if let Some((path, interfaces)) =
                                 args.get::<(glib::variant::ObjectPath, Vec<String>)>()
                             {
+                                app.cache_ordering.borrow_mut().record(
+                                    bluez_cache::Change::Removed(
+                                        path.to_string(),
+                                        interfaces.clone(),
+                                    ),
+                                );
                                 if interfaces.iter().any(|interface| {
                                     interface == ADAPTER || interface == "org.bluez.NetworkServer1"
                                 }) {
@@ -379,6 +404,7 @@ impl App {
                         }
                         _ => return,
                     }
+                    app.update_ble_pairing();
                     app.update_extensions();
                     app.refresh();
                     app.update_autoconnect();
@@ -404,6 +430,14 @@ impl App {
                     else {
                         return;
                     };
+                    app.cache_ordering
+                        .borrow_mut()
+                        .record(bluez_cache::Change::Properties(
+                            path.into(),
+                            interface.clone(),
+                            changed.clone(),
+                            invalidated.clone(),
+                        ));
                     let old = app.properties(path, &interface).unwrap_or_default();
                     {
                         let mut objects = app.objects.borrow_mut();
@@ -426,7 +460,9 @@ impl App {
                     }
                     if interface == DEVICE {
                         app.connections.observed(&app, path, &changed);
+                        app.observe_ble_pairing(path, &changed);
                     }
+                    app.update_ble_pairing();
                     app.device_changed(path, &interface, &old, &changed);
                     app.extension_value(path, &interface, &changed);
                     if interface != "org.bluez.GattCharacteristic1"
@@ -436,10 +472,30 @@ impl App {
                         app.update_extensions();
                     }
                     app.refresh();
-                    if interface == ADAPTER && changed.contains_key("Powered") {
+                    if (interface == ADAPTER && changed.contains_key("Powered"))
+                        || interface == "org.bluez.LEAdvertisingManager1"
+                        || (interface == DEVICE
+                            && [
+                                "Paired", "Trusted", "Blocked", "Name", "Icon", "Modalias",
+                                "UUIDs", "Adapter",
+                            ]
+                            .iter()
+                            .any(|key| changed.contains_key(*key)))
+                    {
                         app.update_autoconnect();
                     }
                     if !invalidated.is_empty() {
+                        let versions: Vec<_> = invalidated
+                            .iter()
+                            .map(|key| {
+                                (
+                                    key.clone(),
+                                    app.cache_ordering
+                                        .borrow()
+                                        .property_version(path, &interface, key),
+                                )
+                            })
+                            .collect();
                         let app = app.clone();
                         let path = path.to_string();
                         spawn(async move {
@@ -453,16 +509,45 @@ impl App {
                                 (&interface,).to_variant(),
                             )
                             .await?;
-                            if *app.bluez_owner.borrow() == owner {
+                            if *app.bluez_owner.borrow() == owner
+                                && app.properties(&path, &interface).is_some()
+                            {
                                 let props = reply
                                     .child_value(0)
                                     .get::<Properties>()
                                     .ok_or("invalid BlueZ properties")?;
-                                app.objects
+                                let current = app.properties(&path, &interface).unwrap_or_default();
+                                let props: Properties = versions
+                                    .into_iter()
+                                    .filter_map(|(key, version)| {
+                                        if current.contains_key(&key)
+                                            || app
+                                                .cache_ordering
+                                                .borrow()
+                                                .property_version(&path, &interface, &key)
+                                                != version
+                                        {
+                                            return None;
+                                        }
+                                        props.get(&key).cloned().map(|value| (key, value))
+                                    })
+                                    .collect();
+                                app.cache_ordering.borrow_mut().record(
+                                    bluez_cache::Change::Properties(
+                                        path.clone(),
+                                        interface.clone(),
+                                        props.clone(),
+                                        vec![],
+                                    ),
+                                );
+                                if let Some(current) = app
+                                    .objects
                                     .borrow_mut()
-                                    .entry(path)
-                                    .or_default()
-                                    .insert(interface, props);
+                                    .get_mut(&path)
+                                    .and_then(|object| object.get_mut(&interface))
+                                {
+                                    current.extend(props);
+                                }
                                 app.update_extensions();
                                 app.update_network();
                                 app.refresh();
@@ -482,6 +567,7 @@ impl App {
                 with_app(|app| {
                     app.connections.clear();
                     *app.bluez_owner.borrow_mut() = owner.clone();
+                    let generation = app.cache_ordering.borrow_mut().begin_snapshot();
                     spawn(async move {
                         let snapshot = call(
                             &app.system,
@@ -491,11 +577,24 @@ impl App {
                             "GetManagedObjects",
                             ().to_variant(),
                         )
-                        .await?;
+                        .await
+                        .inspect_err(|_| {
+                            app.cache_ordering.borrow_mut().cancel_snapshot(generation);
+                        })?;
                         if *app.bluez_owner.borrow() != owner {
                             return Ok(());
                         }
-                        *app.objects.borrow_mut() = Self::load_snapshot(&snapshot)?;
+                        let snapshot = Self::load_snapshot(&snapshot).inspect_err(|_| {
+                            app.cache_ordering.borrow_mut().cancel_snapshot(generation);
+                        })?;
+                        let Some(snapshot) = app
+                            .cache_ordering
+                            .borrow_mut()
+                            .finish_snapshot(generation, snapshot)
+                        else {
+                            return Ok(());
+                        };
+                        *app.objects.borrow_mut() = snapshot;
                         app.update_extensions();
                         app.refresh();
                         app.update_autoconnect();
@@ -512,6 +611,7 @@ impl App {
                 with_app(|app| {
                     app.connections.clear();
                     app.bluez_owner.borrow_mut().clear();
+                    app.cache_ordering.borrow_mut().reset();
                     app.objects.borrow_mut().clear();
                     app.sharing.registered.borrow_mut().clear();
                     app.update_extensions();
@@ -549,7 +649,7 @@ pub fn run() -> Result<()> {
                 crate::logging::LEVEL.store(level, std::sync::atomic::Ordering::Relaxed);
             }
             "-h" | "--help" => {
-                println!("blueman-rs [--inspect] [--loglevel LEVEL] [--syslog]");
+                println!("blueman.rs [--inspect] [--loglevel LEVEL] [--syslog]");
                 return Ok(());
             }
             _ => return Err(format!("unknown argument: {arg}").into()),
@@ -587,6 +687,7 @@ pub fn run() -> Result<()> {
         application,
         loop_: glib::MainLoop::new(None, false),
         objects: RefCell::new(Objects::new()),
+        cache_ordering: RefCell::new(bluez_cache::Ordering::default()),
         bluez_owner: RefCell::new(String::new()),
         settings,
         enabled: RefCell::new(BTreeSet::new()),
@@ -597,11 +698,16 @@ pub fn run() -> Result<()> {
         rfkill_monitor: RefCell::new(None),
         timers: RefCell::new(HashMap::new()),
         connections: connection::Connections::default(),
+        autoconnect_adverts: autoconnect_advert::Advertisements::default(),
+        ble_pairing: RefCell::new(None),
+        ble_pairing_alias: RefCell::new(None),
+        ble_pairing_seen: RefCell::new(BTreeSet::new()),
         agent: agent::Agent::default(),
         transfer: transfer::Transfers::default(),
         serial: serial::Serial::default(),
         extensions: extensions::Extensions::startup(inspect),
         sharing: network::sharing::Sharing::default(),
+        airdrop: airdrop::AirDrop::default(),
         inhibition: Cell::new(0),
         plugin_window: RefCell::new(None),
         tray: RefCell::new(None),
@@ -639,12 +745,14 @@ pub fn run() -> Result<()> {
     app.export_agent()?;
     app.watch_tray();
     app.watch_bluez();
+    app.watch_autoconnect_resume();
     app.watch_ancs();
     app.watch_rfkill();
     app.watch_transfers()?;
     app.watch_settings();
     app.watch_profile_database();
     app.watch_network();
+    app.watch_airdrop_service();
     app.refresh();
     glib::source::unix_signal_add_local(1, || {
         with_app(|app| app.schedule_profile_reload());

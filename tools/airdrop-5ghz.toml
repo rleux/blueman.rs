@@ -1,0 +1,3 @@
+# Experimental preference; the kernel may reject 5 GHz and fall back to 6.
+channels = [149, 44, 6]
+probe_no_ir = true

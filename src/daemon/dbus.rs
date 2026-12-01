@@ -241,29 +241,32 @@ impl App {
             menu.push(row);
         }
         if self.enabled("DiscvManager") {
-            if let Some((_, adapter)) = self.default_adapter() {
-                if get::<bool>(&adapter, "Powered")
-                    && (!get::<bool>(&adapter, "Discoverable")
-                        || get::<u32>(&adapter, "DiscoverableTimeout") > 0)
-                {
+            if let Some((path, adapter)) = self.default_adapter() {
+                if get::<bool>(&adapter, "Powered") {
                     let discoverable = get::<bool>(&adapter, "Discoverable");
                     let mut row = Row::new(
                         20 << 8,
                         if discoverable {
-                            "Discoverable…"
+                            "Stop being _discoverable"
                         } else {
                             "_Make Discoverable"
                         },
                         "edit-find-symbolic",
                         Action::Discoverable,
                     );
-                    row.sensitive = !discoverable;
+                    row.sensitive = discoverable || self.ble_pairing_alias.borrow().is_none();
+                    if let Some(name) = self.ble_pairing_name(&path) {
+                        row.tooltip = Some(format!("Select {name} in the device's Bluetooth settings to pair over BLE. Confirm matching pairing codes on both devices."));
+                    }
                     menu.push(row);
                 }
             }
         }
         if self.enabled("Networking") {
             menu.push(self.network_sharing_row());
+        }
+        if self.enabled("AirDrop") {
+            menu.push(self.airdrop_row());
         }
         if self.enabled("StandardItems") {
             menu.push(Row::separator(21 << 8));
@@ -289,8 +292,16 @@ impl App {
                     true
                 }
             });
-            let send_files = self.enabled("StandardItems") && supports_object_push(props);
-            if !self.enabled("DisconnectItems") && !send_files && extras.is_empty() {
+            let air_send = self.enabled("AirDrop") && supports_airdrop(props);
+            let send_files =
+                self.enabled("StandardItems") && (supports_object_push(props) || air_send);
+            let auto_connect = self.enabled("AutoConnect")
+                && get::<bool>(props, "Paired")
+                && !get::<Vec<String>>(props, "UUIDs")
+                    .iter()
+                    .any(|uuid| short_uuid(uuid) == Some(0x1812));
+            if !self.enabled("DisconnectItems") && !send_files && !auto_connect && extras.is_empty()
+            {
                 continue;
             }
             let index = if let Some(index) = device_ids.get(path) {
@@ -314,24 +325,58 @@ impl App {
                 device.tooltip = extra.tooltip;
                 device.children.extend(extra.children);
             }
-            if !device.children.is_empty() && (send_files || self.enabled("DisconnectItems")) {
+            if !device.children.is_empty()
+                && (send_files || auto_connect || self.enabled("DisconnectItems"))
+            {
                 device.children.push(Row::separator(0));
             }
             if send_files {
                 let mut send = Row::new(
                     0,
-                    "Send _Files…",
+                    if air_send {
+                        "Send _files via AirDrop…"
+                    } else {
+                        "Send _Files…"
+                    },
                     "blueman-send-symbolic",
                     Action::SendFiles(path.clone()),
                 );
-                send.sensitive = props
-                    .get("Adapter")
-                    .and_then(|value| value.get::<glib::variant::ObjectPath>())
-                    .and_then(|adapter| self.properties(adapter.as_str(), ADAPTER))
-                    .is_some_and(|adapter| get::<bool>(&adapter, "Powered"));
+                send.sensitive = if air_send {
+                    self.airdrop.sender.borrow().is_none() && !self.airdrop_receiving()
+                } else {
+                    props
+                        .get("Adapter")
+                        .and_then(|value| value.get::<glib::variant::ObjectPath>())
+                        .and_then(|adapter| self.properties(adapter.as_str(), ADAPTER))
+                        .is_some_and(|adapter| get::<bool>(&adapter, "Powered"))
+                };
+                if air_send {
+                    send.tooltip = Some(if self.airdrop_receiving() {
+                        "An incoming AirDrop transfer is in progress. Wait until it finishes."
+                            .into()
+                    } else if self.airdrop.sender.borrow().is_some() {
+                        "Another AirDrop transfer is in progress.".into()
+                    } else {
+                        "Send via AirDrop to this iPhone. Open AirDrop on the iPhone with receiving enabled.".into()
+                    });
+                }
                 device.children.push(send);
             }
-            if self.enabled("DisconnectItems") {
+            if auto_connect {
+                let enabled = self.connections.autoconnect_enabled(self, props);
+                let mut auto = Row::new(
+                    0,
+                    "_Auto-connect",
+                    "bluetooth-symbolic",
+                    Action::AutoConnect(path.clone(), !enabled),
+                );
+                auto.toggle_type = Some("checkmark");
+                auto.toggle_state = Some(enabled);
+                auto.sensitive = enabled || !is_iphone(props) || get::<bool>(props, "Trusted");
+                auto.tooltip = Some(if auto.sensitive { "Automatically reconnect audio and input profiles when this device is available." } else { "Trust the iPhone in Devices before enabling auto-connect." }.into());
+                device.children.push(auto);
+            }
+            if self.enabled("DisconnectItems") && get::<bool>(props, "Connected") {
                 device.children.push(Row::new(
                     0,
                     "Disconnect",
@@ -471,7 +516,12 @@ impl App {
             Action::None => return Err("menu item has no action".into()),
             Action::Power => self.set_power(!self.powered()).await?,
             Action::Discoverable => {
-                let (path, _) = self.default_adapter().ok_or("no Bluetooth adapter")?;
+                let (path, adapter) = self.default_adapter().ok_or("no Bluetooth adapter")?;
+                if get::<bool>(&adapter, "Discoverable") {
+                    self.set_property(&path, ADAPTER, "Discoverable", false.to_variant())
+                        .await?;
+                    return Ok(());
+                }
                 let time = self
                     .config("discovery")
                     .value("time", 60_i32)
@@ -488,6 +538,13 @@ impl App {
                 let props = self
                     .properties(&path, DEVICE)
                     .ok_or("device is unavailable")?;
+                if self.enabled("StandardItems")
+                    && self.enabled("AirDrop")
+                    && supports_airdrop(&props)
+                {
+                    self.choose_airdrop_files(&path, &props)?;
+                    return Ok(());
+                }
                 if !self.enabled("StandardItems") || !supports_object_push(&props) {
                     return Err("device does not support Object Push".into());
                 }
@@ -552,11 +609,15 @@ impl App {
                 )
                 .await?;
             }
+            Action::AutoConnect(path, enabled) => {
+                self.connections.set_autoconnect(self, &path, enabled)?
+            }
             Action::NetworkSharing(enabled) => self.set_network_sharing(enabled)?,
+            Action::AirDrop(enabled) => self.set_airdrop(enabled)?,
             Action::Plugins => self.show_plugins(),
             Action::About => {
                 let dialog = gtk::AboutDialog::builder()
-                    .program_name("Blueman applet (Rust)")
+                    .program_name("blueman.rs")
                     .version(env!("CARGO_PKG_VERSION"))
                     .license_type(gtk::License::Gpl30)
                     .website("https://github.com/blueman-project/blueman")

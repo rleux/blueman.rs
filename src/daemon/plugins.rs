@@ -88,7 +88,7 @@ impl App {
             return;
         }
         let window = gtk::Window::builder()
-            .title("Blueman plugins (Rust)")
+            .title("blueman.rs plugins")
             .default_width(380)
             .default_height(540)
             .build();
@@ -316,11 +316,13 @@ impl App {
     }
 
     pub fn autoconnect_allowed(&self, path: &str, props: &Properties) -> bool {
-        !self.is_extension_control(path, props)
+        !self.is_extension_control(path, props) && !self.ble_pairing_blocks(path, props)
     }
 
     pub fn update_autoconnect(self: &Rc<Self>) {
         self.connections.update_autoconnect(self);
+        self.update_autoconnect_adverts();
+        self.update_ble_pairing();
     }
 
     pub fn device_changed(
@@ -370,7 +372,7 @@ impl App {
         let icon = icon.to_string();
         spawn(async move {
             let parameters = (
-                "Blueman",
+                "blueman.rs",
                 0_u32,
                 icon,
                 title,
@@ -410,7 +412,7 @@ impl App {
                     "/org/freedesktop/ScreenSaver",
                     "org.freedesktop.ScreenSaver",
                     "Inhibit",
-                    ("Blueman", "Bluetooth game controller connected").to_variant(),
+                    ("blueman.rs", "Bluetooth game controller connected").to_variant(),
                 )
                 .await;
                 match reply {
@@ -449,6 +451,9 @@ impl App {
     }
 
     pub fn shutdown(&self) {
+        self.shutdown_ble_pairing();
+        self.stop_autoconnect_adverts();
+        self.stop_airdrop();
         self.tray.borrow_mut().take();
         self.stop_network_sharing();
         self.stop_profile_reload();

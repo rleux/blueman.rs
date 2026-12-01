@@ -104,6 +104,9 @@ impl App {
                 if !get::<bool>(props, "Connected") || get::<bool>(props, "Blocked") {
                     continue;
                 }
+                if self.ble_pairing_blocks(device.as_str(), props) {
+                    continue;
+                }
                 let mut remote = None;
                 let mut update = None;
                 for (child, interfaces) in objects.iter() {

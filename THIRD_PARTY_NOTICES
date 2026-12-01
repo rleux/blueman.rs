@@ -31,3 +31,7 @@ https://github.com/pwr-Solaar/Solaar
 Solaar reference implementation: Copyright (C) 2012-2013 Daniel Pavel;
 Copyright (C) 2014-2024 Solaar Contributors. GPL-2.0-or-later.
 The native read-only reader follows the documented HID++ report formats.
+
+Owly AWDL, radio and AirDrop libraries and adapted CLI/service integration
+Copyright Owly contributors, MIT license.
+Vendored source and license in vendor/owly.
