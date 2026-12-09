@@ -9,8 +9,7 @@ const LOGIN: &str = "org.freedesktop.login1";
 const LOGIN_PATH: &str = "/org/freedesktop/login1";
 const MANAGER: &str = "org.freedesktop.login1.Manager";
 const SESSION: &str = "org.freedesktop.login1.Session";
-const SAVER: &str = "org.xfce.ScreenSaver";
-const SAVER_PATH: &str = "/org/xfce/ScreenSaver";
+const USER: &str = "org.freedesktop.login1.User";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const SETTLE: Duration = Duration::from_secs(2);
 const BEARERS: [&str; 2] = ["org.bluez.Bearer.LE1", "org.bluez.Bearer.BREDR1"];
@@ -30,7 +29,6 @@ pub(super) struct ProximityLock {
 struct OwnedLock {
     phone: String,
     session: String,
-    saver: String,
     revision: u64,
     confirm_by: Option<Instant>,
 }
@@ -225,30 +223,6 @@ impl App {
                 });
             },
         );
-        self.session.signal_subscribe(
-            Some(SAVER),
-            Some(SAVER),
-            Some("ActiveChanged"),
-            Some(SAVER_PATH),
-            None,
-            gio::DBusSignalFlags::NONE,
-            |_, sender, _, _, _, args| {
-                let Some((active,)) = args.get::<(bool,)>() else {
-                    return;
-                };
-                with_app(|app| {
-                    let mut owned = app.proximity_lock.owned.borrow_mut();
-                    let Some(lock) = owned.as_mut().filter(|lock| lock.saver == sender) else {
-                        return;
-                    };
-                    if !active || lock.confirm_by.is_some_and(|until| Instant::now() > until) {
-                        owned.take();
-                    } else {
-                        lock.confirm_by = None;
-                    }
-                });
-            },
-        );
         self.system.signal_subscribe(
             Some(LOGIN),
             Some(PROPERTIES),
@@ -257,17 +231,29 @@ impl App {
             Some(SESSION),
             gio::DBusSignalFlags::NONE,
             |_, _, path, _, _, args| {
-                let Some((_, changed, _)) = args.get::<(String, Properties, Vec<String>)>() else {
+                let Some((_, changed, invalidated)) =
+                    args.get::<(String, Properties, Vec<String>)>()
+                else {
                     return;
                 };
-                if changed.get("Active").and_then(|v| v.get::<bool>()) == Some(false) {
-                    with_app(|app| {
-                        let mut owned = app.proximity_lock.owned.borrow_mut();
-                        if owned.as_ref().is_some_and(|lock| lock.session == path) {
-                            owned.take();
-                        }
-                    });
-                }
+                with_app(|app| {
+                    let mut owned = app.proximity_lock.owned.borrow_mut();
+                    let Some(lock) = owned.as_mut().filter(|lock| lock.session == path) else {
+                        return;
+                    };
+                    let locked = changed.get("LockedHint").and_then(|v| v.get::<bool>());
+                    if changed.get("Active").and_then(|v| v.get::<bool>()) == Some(false)
+                        || locked == Some(false)
+                        || invalidated
+                            .iter()
+                            .any(|key| matches!(key.as_str(), "Active" | "LockedHint"))
+                        || lock.confirm_by.is_some_and(|until| Instant::now() > until)
+                    {
+                        owned.take();
+                    } else if locked == Some(true) {
+                        lock.confirm_by = None;
+                    }
+                });
             },
         );
     }
@@ -364,18 +350,34 @@ impl App {
             {
                 return Ok(());
             }
-            let session = call(
+            // The applet may run outside a login session under the user manager.
+            let (user,) = call(
                 &app.system,
                 LOGIN,
                 LOGIN_PATH,
                 MANAGER,
-                "GetSessionByPID",
-                (std::process::id(),).to_variant(),
+                "GetUser",
+                (nix::unistd::Uid::effective().as_raw(),).to_variant(),
             )
             .await?
             .get::<(glib::variant::ObjectPath,)>()
-            .ok_or("logind did not identify the applet session")?
-            .0;
+            .ok_or("logind did not identify the applet user")?;
+            let display = call(
+                &app.system,
+                LOGIN,
+                user.as_str(),
+                PROPERTIES,
+                "Get",
+                (USER, "Display").to_variant(),
+            )
+            .await?;
+            let (id, session) = display
+                .get::<(glib::Variant,)>()
+                .and_then(|(v,)| v.get::<(String, glib::variant::ObjectPath)>())
+                .ok_or("Invalid logind display session property")?;
+            if id.is_empty() || session.as_str() == "/" {
+                return Ok(());
+            }
             let props = call(
                 &app.system,
                 LOGIN,
@@ -390,31 +392,14 @@ impl App {
             .0;
             if !get::<bool>(&props, "Active")
                 || props.get("Remote").and_then(|v| v.get::<bool>()) != Some(false)
+                || !matches!(
+                    get::<String>(&props, "Type").as_str(),
+                    "x11" | "wayland" | "mir"
+                )
             {
                 return Ok(());
             }
-            let (saver,) = call(
-                &app.session,
-                "org.freedesktop.DBus",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus",
-                "GetNameOwner",
-                (SAVER,).to_variant(),
-            )
-            .await?
-            .get::<(String,)>()
-            .ok_or("Cannot identify the XFCE screensaver")?;
-            let (active,) = call(
-                &app.session,
-                &saver,
-                SAVER_PATH,
-                SAVER,
-                "GetActive",
-                ().to_variant(),
-            )
-            .await?
-            .get::<(bool,)>()
-            .ok_or("Cannot read XFCE screensaver state")?;
+            let locked = props.get("LockedHint").and_then(|v| v.get::<bool>());
             let sleep = call(
                 &app.system,
                 LOGIN,
@@ -436,22 +421,17 @@ impl App {
             let state = &app.proximity_lock;
             if connected {
                 let lock = state.owned.borrow_mut().take();
-                if !active
+                if locked != Some(true)
                     || lock.is_none_or(|lock| {
-                        lock.confirm_by.is_some()
-                            || lock.session != session.as_str()
-                            || lock.saver != saver
+                        lock.confirm_by.is_some() || lock.session != session.as_str()
                     })
                 {
                     return Ok(());
                 }
-            } else if !active && !get::<bool>(&props, "LockedHint") {
-                // XFCE uses Active for both blanking and locking. Do not claim an
-                // existing active screen, but still ask logind to lock it.
+            } else if locked == Some(false) {
                 *state.owned.borrow_mut() = Some(OwnedLock {
                     phone: address,
                     session: session.to_string(),
-                    saver,
                     revision,
                     confirm_by: Some(Instant::now() + SETTLE),
                 });

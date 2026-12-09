@@ -203,13 +203,15 @@ and [Apple device BLE service observations](https://darkmentor.com/Blue2thprint_
 ### Lock session on disconnect
 
 With the ANCS plugin enabled, turn on **Lock session on disconnect** in the
-device submenu of a bonded, trusted iPhone. The checkbox is off by
-default and saved per phone. The feature uses XFCE Screensaver with logind
-in the applet's active local session.
+device submenu of a bonded, trusted iPhone. The checkbox is off by default and
+saved per phone. The applet asks logind to lock the user's active local graphical
+session. The desktop handles the lock and reports its state through logind's
+`LockedHint`.
 
 A connection drop lasting two seconds can request a lock once both BLE
-and Classic Bluetooth are down and no other enabled phone remains connected. The same phone can unlock a screen
-that the applet locked. Manual screensaver locks, suspend locks, and
+and Classic Bluetooth are down and no other enabled phone remains connected.
+The same phone can unlock the session if the applet requested the lock and the
+desktop confirmed it through `LockedHint`. Manual locks, suspend locks, and
 locks already active when the applet starts still require normal unlock.
 The applet cancels pending actions on suspend, resume, and Bluetooth
 adapter power changes, and ignores disconnects it initiated.

@@ -314,35 +314,33 @@ if BLE_PAIRING:
 LOGIN = 'org.freedesktop.login1'
 LOGIN_PATH = '/org/freedesktop/login1'
 LOGIN_SESSION = LOGIN_PATH + '/session/test'
-SAVER = 'org.xfce.ScreenSaver'
-SAVER_PATH = '/org/xfce/ScreenSaver'
+LOGIN_USER = LOGIN_PATH + '/user/test'
 PHONE_BEARERS = ['org.bluez.Bearer.LE1', 'org.bluez.Bearer.BREDR1']
-desktop = {'active': False, 'calls': []}
+desktop = {'calls': []}
 if PROXIMITY_LOCK:
     objects[RECENT]['org.bluez.Device1']['Bonded'] = v('b', True)
     if PROXIMITY_REASONS:
         for bearer in PHONE_BEARERS:
             objects[RECENT][bearer] = {'Connected': v('b', False)}
     objects[LOGIN_PATH] = {LOGIN + '.Manager': {'PreparingForSleep': v('b', False)}}
+    objects[LOGIN_USER] = {LOGIN + '.User': {'Display': v('(so)', ('test', LOGIN_SESSION))}}
     objects[LOGIN_SESSION] = {LOGIN + '.Session': {
-        'LockedHint': v('b', False), 'Active': v('b', True), 'Remote': v('b', False)}}
+        'LockedHint': v('b', False), 'Active': v('b', True), 'Remote': v('b', False), 'Type': v('s', 'wayland')}}
 
-def saver_active(active):
-    desktop['active'] = active
-    bus.emit_signal(None, SAVER_PATH, SAVER, 'ActiveChanged', v('(b)', (active,)))
+def session_locked(locked):
+    prop_set(None, None, LOGIN_SESSION, LOGIN + '.Session', 'LockedHint', v('b', locked))
 
 def method(connection, sender, path, interface, member, parameters, invocation):
     args = parameters.unpack()
     calls.append((member, args))
-    if PROXIMITY_LOCK and path in (LOGIN_PATH, LOGIN_SESSION, SAVER_PATH):
-        if member == 'GetSessionByPID':
-            invocation.return_value(v('(o)', (LOGIN_SESSION,)))
-        elif member == 'GetActive':
-            invocation.return_value(v('(b)', (desktop['active'],)))
+    if PROXIMITY_LOCK and path in (LOGIN_PATH, LOGIN_SESSION):
+        if member == 'GetUser':
+            assert args == (os.geteuid(),), args
+            invocation.return_value(v('(o)', (LOGIN_USER,)))
         else:
             assert member in ('Lock', 'Unlock'), member
             desktop['calls'].append(member)
-            saver_active(member == 'Lock')
+            session_locked(member == 'Lock')
             invocation.return_value(v('()', ()))
         return
 
@@ -893,10 +891,6 @@ for name in ["org.bluez", "org.bluez.obex", "org.freedesktop.Notifications", NM,
     assert call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "(su)", (name, 0))[0] == 1
 if AUTOCONNECT_PHONE:
     assert call('org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','RequestName','(su)',('org.freedesktop.login1',0))[0]==1
-if PROXIMITY_LOCK:
-    assert call('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
-                'RequestName', '(su)', (SAVER, 0))[0] == 1
-    register(SAVER_PATH, SAVER, m('GetActive', outputs=['b']))
 if AIRDROP:
     assert call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "(su)", ("org.freedesktop.FileManager1", 0))[0] == 1
     register("/org/freedesktop/FileManager1", "org.freedesktop.FileManager1", m("ShowItems", ["as", "s"]))
@@ -920,7 +914,7 @@ for path, interfaces in objects.items():
     for interface, props in interfaces.items():
         body = "".join(f'<property name="{name}" type="{value.get_type_string()}" access="readwrite"/>' for name, value in props.items())
         if PROXIMITY_LOCK and path == LOGIN_PATH:
-            body += m('GetSessionByPID', ['u'], ['o'])
+            body += m('GetUser', ['u'], ['o'])
         if PROXIMITY_LOCK and path == LOGIN_SESSION:
             body += m('Lock') + m('Unlock')
         if (AMS or ANCS) and interface == "org.bluez.Adapter1":
@@ -2122,7 +2116,7 @@ def worker():
             phone(True)
             time.sleep(2.2)
             assert desktop['calls'] == ['Lock', 'Unlock'], desktop
-            saver_active(True)
+            session_locked(True)
             sleep_state(False)
             phone(False)
             phone(True)
@@ -2134,7 +2128,7 @@ def worker():
             phone(True)
             time.sleep(2.2)
             assert desktop['calls'] == ['Lock', 'Unlock', 'Lock'], desktop
-            saver_active(False)
+            session_locked(False)
             phone(False)
             expected = ['Lock', 'Unlock', 'Lock', 'Lock']
             wait(lambda: desktop['calls'] == expected, 'second unexplained drop did not lock')
