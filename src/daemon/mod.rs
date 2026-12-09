@@ -442,7 +442,25 @@ impl App {
                             changed.clone(),
                             invalidated.clone(),
                         ));
-                    let old = app.properties(path, &interface).unwrap_or_default();
+                    // Discovery reports feed auto-connect but do not change the tray or extensions.
+                    let scan_only = interface == DEVICE
+                        && invalidated.is_empty()
+                        && changed.keys().all(|key| {
+                            matches!(
+                                key.as_str(),
+                                "RSSI"
+                                    | "TxPower"
+                                    | "ManufacturerData"
+                                    | "ServiceData"
+                                    | "AdvertisingData"
+                                    | "AdvertisingFlags"
+                            )
+                        });
+                    let old = if scan_only {
+                        Properties::new()
+                    } else {
+                        app.properties(path, &interface).unwrap_or_default()
+                    };
                     {
                         let mut objects = app.objects.borrow_mut();
                         let props = objects
@@ -465,6 +483,9 @@ impl App {
                     }
                     if interface == DEVICE {
                         app.connections.observed(&app, path, &changed);
+                        if scan_only {
+                            return;
+                        }
                         app.observe_ble_pairing(path, &changed);
                     }
                     app.update_ble_pairing();
