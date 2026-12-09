@@ -86,13 +86,12 @@ impl ProximityLock {
 
 impl App {
     pub(super) fn proximity_lock_eligible(&self, path: &str, props: &Properties) -> bool {
-        self.enabled("AutoConnect")
+        self.enabled("ANCS")
             && is_iphone(props)
             && get::<bool>(props, "Bonded")
             && get::<bool>(props, "Trusted")
             && !get::<bool>(props, "Blocked")
             && self.autoconnect_allowed(path, props)
-            && self.connections.autoconnect_enabled(self, props)
     }
 
     pub(super) fn set_proximity_lock(self: &Rc<Self>, path: &str, enabled: bool) -> Result<()> {
@@ -100,7 +99,7 @@ impl App {
             .properties(path, DEVICE)
             .ok_or("Bluetooth device is unavailable")?;
         if enabled && !self.proximity_lock_eligible(path, &props) {
-            return Err("Bond and trust the iPhone, then enable Auto-connect first".into());
+            return Err("Bond and trust the iPhone, then enable the ANCS plugin first".into());
         }
         let address = phone_address(&props);
         if address.is_empty() {

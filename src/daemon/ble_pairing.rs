@@ -2,7 +2,7 @@
 use super::*;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-const ANCS: &str = "7905f431-b5ce-4e99-a40f-4b1e122d00d0";
+use super::autoconnect_advert::ANCS;
 const LE_BEARER: &str = "org.bluez.Bearer.LE1";
 const ADVERTISING: &str = "org.bluez.LEAdvertisingManager1";
 
@@ -387,7 +387,11 @@ impl App {
                 if let Some(error) = error {
                     app.report(error);
                 } else if success {
-                    app.notify("Device paired via BLE", "Allow notification sharing on the device if requested. Enable Auto-connect in its submenu to reconnect automatically.", "bluetooth-symbolic");
+                    app.notify(
+                        "Device paired via BLE",
+                        "Allow notification sharing on the device if requested.",
+                        "bluetooth-symbolic",
+                    );
                 }
             }
             Ok(())

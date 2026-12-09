@@ -359,8 +359,8 @@ impl Connections {
         if !get::<bool>(&props, "Paired") {
             return Err("Pair this device first".into());
         }
-        if enabled && is_iphone(&props) && !get::<bool>(&props, "Trusted") {
-            return Err("Trust the iPhone first to enable automatic connections".into());
+        if is_iphone(&props) {
+            return Err("iPhone reconnect uses the ANCS plugin".into());
         }
         let target = get::<String>(&props, "Address");
         let mut services = app

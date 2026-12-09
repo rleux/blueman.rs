@@ -202,8 +202,8 @@ and [Apple device BLE service observations](https://darkmentor.com/Blue2thprint_
 
 ### Lock session on disconnect
 
-Enable **Auto-connect** for a bonded, trusted iPhone, then enable
-**Lock session on disconnect** in its device submenu. The checkbox is off by
+With the ANCS plugin enabled, turn on **Lock session on disconnect** in the
+device submenu of a bonded, trusted iPhone. The checkbox is off by
 default and saved per phone. The feature uses XFCE Screensaver with logind
 in the applet's active local session.
 

@@ -477,6 +477,12 @@ impl App {
                         app.update_extensions();
                     }
                     app.refresh();
+                    if interface == ADAPTER
+                        && changed.contains_key("Alias")
+                        && app.ble_pairing_adapter().as_deref() != Some(path)
+                    {
+                        app.update_autoconnect_adverts();
+                    }
                     if (interface == ADAPTER && changed.contains_key("Powered"))
                         || interface == "org.bluez.LEAdvertisingManager1"
                         || (interface == DEVICE

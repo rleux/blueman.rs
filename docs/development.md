@@ -328,8 +328,8 @@ These companion programs have not been rewritten.
 
 At idle, the applet waits for BlueZ, OBEX, settings, rfkill and desktop events.
 Automatic connections require configured services and powered Bluetooth.
-Configured paired, trusted iPhones use a connectable BLE advertisement soliciting
-ANCS (`7905f431-b5ce-4e99-a40f-4b1e122d00d0`). The phone initiates the connection;
+The ANCS plugin keeps a connectable BLE advertisement on each powered adapter
+with LE advertising support and a paired, trusted ANCS-capable device. It solicits ANCS (`7905f431-b5ce-4e99-a40f-4b1e122d00d0`). The phone initiates the connection;
 the applet does not scan or continuously poll the phone. This works when iOS is
 not advertising an address that resolves to its stored identity. Existing BlueZ
 policy and extension activation handle the incoming connection. A live test on
@@ -340,7 +340,7 @@ It requests ANCS from the phone; it does not advertise a host ANCS server.
 Advertising starts at an explicit 20 ms interval for at least 30 seconds, then
 switches to exactly 760 ms, following Apple's recommended discovery intervals
 instead of the controller's 1,280 ms default. Resume, applet/BlueZ restart, or
-disabling and re-enabling auto-connect starts a new fast phase. The one-shot
+disabling and re-enabling ANCS starts a new fast phase. The one-shot
 phase timer changes advertising parameters; it does not poll for the phone.
 On BlueZ 5.72, advertising interval properties require `Experimental = true` in `/etc/bluetooth/main.conf`;
 otherwise BlueZ ignores them and uses its default. Faster advertising does not
@@ -383,26 +383,20 @@ Isolated BLE-first pairing regression (fake BlueZ; no real radio use):
 dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --ble-pairing
 ```
 
-Connect the phone once and enable **Auto-connect** in its tray submenu. This
-requires a trusted, paired phone. Existing selections are preserved; the checkbox
-reads addresses and device paths and writes the path format used by the original
-Blueman device manager. Devices advertising Bluetooth LE HID (`0x1812`) do not
-show this checkbox because BlueZ already manages their reconnection.
-One solicitation per powered adapter is kept while any
-eligible iPhone has auto-connect enabled, including while connected, so it remains
-available after a phone disconnects. Enabling this option does not automatically
-pair or trust other phones. The advertisement is removed when disabled, the
-adapter powers off, BlueZ disappears, or the applet exits; late registrations are
-also unregistered. Registration errors are logged without a retry loop; toggle
-Auto-connect to retry. On the login1 resume event, the applet unregisters and
-recreates its solicitation: after suspend, BlueZ may still report an active
-registration even though the controller no longer advertises it correctly.
-Resume does not enable disabled auto-connect or start availability polling.
+The advertisement stays available while eligible phones connect and disconnect.
+Normal discoverability temporarily advertises for pairing, including before the
+first phone is paired. The reconnect advertisement is removed when ANCS is
+disabled, the last eligible device is removed, the adapter powers off, BlueZ
+disappears, or the applet exits. Late registrations are also
+unregistered. Registration errors are logged without a retry loop. Toggle ANCS
+to retry. On login1 resume, the applet recreates its solicitation because BlueZ
+can retain the registration after the controller has stopped advertising.
 No experimental advertisement-monitor API is required.
 
-Other devices retain the autoconnect timer and failure backoff: 1, 2, 5 and 15
+Other paired devices retain the tray **Auto-connect** option and retry backoff: 1, 2, 5 and 15
 times the configured interval (normally 60 seconds). Fresh discovery updates can
 trigger an earlier retry. The applet does not start normal background discovery.
+Devices advertising Bluetooth LE HID (`0x1812`) omit the checkbox because BlueZ manages their reconnection.
 Manual connections bypass the retry delay. Connection operations are queued per
 device, with consecutive duplicate requests sharing the same result. Device
 removal, adapter power changes and BlueZ restarts invalidate pending results.

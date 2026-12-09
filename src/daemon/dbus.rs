@@ -296,11 +296,18 @@ impl App {
             let send_files =
                 self.enabled("StandardItems") && (supports_object_push(props) || air_send);
             let auto_connect = self.enabled("AutoConnect")
+                && !is_iphone(props)
                 && get::<bool>(props, "Paired")
                 && !get::<Vec<String>>(props, "UUIDs")
                     .iter()
                     .any(|uuid| short_uuid(uuid) == Some(0x1812));
-            if !self.enabled("DisconnectItems") && !send_files && !auto_connect && extras.is_empty()
+            let lock_session =
+                is_iphone(props) && (self.enabled("ANCS") || self.proximity_lock.enabled(props));
+            if !self.enabled("DisconnectItems")
+                && !send_files
+                && !auto_connect
+                && !lock_session
+                && extras.is_empty()
             {
                 continue;
             }
@@ -372,27 +379,26 @@ impl App {
                 );
                 auto.toggle_type = Some("checkmark");
                 auto.toggle_state = Some(enabled);
-                auto.sensitive = enabled || !is_iphone(props) || get::<bool>(props, "Trusted");
-                auto.tooltip = Some(if auto.sensitive { "Automatically reconnect audio and input profiles when this device is available." } else { "Trust the iPhone in Devices before enabling auto-connect." }.into());
+                auto.tooltip = Some("Automatically reconnect audio and input profiles when this device is available.".into());
                 device.children.push(auto);
-                if is_iphone(props) {
-                    let checked = self.proximity_lock.enabled(props);
-                    let mut lock = Row::new(
-                        0,
-                        "Lock session on disconnect",
-                        "system-lock-screen-symbolic",
-                        Action::ProximityLock(path.clone(), !checked),
-                    );
-                    lock.toggle_type = Some("checkmark");
-                    lock.toggle_state = Some(checked);
-                    lock.sensitive = checked || self.proximity_lock_eligible(path, props);
-                    lock.tooltip = Some(if lock.sensitive {
-                        "Lock when this iPhone drops its connection and unlock that lock when it reconnects."
-                    } else {
-                        "Bond and trust this iPhone and enable Auto-connect first."
-                    }.into());
-                    device.children.push(lock);
-                }
+            }
+            if lock_session {
+                let checked = self.proximity_lock.enabled(props);
+                let mut lock = Row::new(
+                    0,
+                    "Lock session on disconnect",
+                    "system-lock-screen-symbolic",
+                    Action::ProximityLock(path.clone(), !checked),
+                );
+                lock.toggle_type = Some("checkmark");
+                lock.toggle_state = Some(checked);
+                lock.sensitive = checked || self.proximity_lock_eligible(path, props);
+                lock.tooltip = Some(if lock.sensitive {
+                    "Lock when this iPhone drops its connection and unlock that lock when it reconnects."
+                } else {
+                    "Bond and trust this iPhone and enable the ANCS plugin first."
+                }.into());
+                device.children.push(lock);
             }
             if self.enabled("DisconnectItems") && get::<bool>(props, "Connected") {
                 device.children.push(Row::new(

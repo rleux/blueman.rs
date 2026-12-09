@@ -1,6 +1,7 @@
-//! Invite bonded iPhones to initiate BLE; no availability scan or retry timer.
+//! Solicit ANCS so iPhones can initiate BLE.
 use super::*;
 
+pub(super) const ANCS: &str = "7905f431-b5ce-4e99-a40f-4b1e122d00d0";
 const MANAGER: &str = "org.bluez.LEAdvertisingManager1";
 const XML: &str = r#"<node><interface name="org.bluez.LEAdvertisement1">
 <method name="Release"/>
@@ -16,7 +17,6 @@ const XML: &str = r#"<node><interface name="org.bluez.LEAdvertisement1">
 #[derive(Default)]
 pub(super) struct Advertisements {
     current: RefCell<BTreeMap<String, Rc<Advertisement>>>,
-    unavailable: RefCell<BTreeSet<String>>,
     slow: RefCell<BTreeSet<String>>,
     next: Cell<u64>,
 }
@@ -35,7 +35,7 @@ struct Advertisement {
 fn property(name: &str, interval: u32) -> glib::Variant {
     match name {
         "Type" => "peripheral".to_variant(),
-        "SolicitUUIDs" => vec!["7905f431-b5ce-4e99-a40f-4b1e122d00d0"].to_variant(),
+        "SolicitUUIDs" => vec![ANCS].to_variant(),
         "Discoverable" => true.to_variant(),
         "MinInterval" | "MaxInterval" => interval.to_variant(),
         "Includes" => vec!["tx-power"].to_variant(),
@@ -152,27 +152,26 @@ impl App {
     pub(super) fn update_autoconnect_adverts(self: &Rc<Self>) {
         let owner = self.bluez_owner.borrow().clone();
         let mut wanted = BTreeSet::new();
-        if self.enabled("AutoConnect") && !owner.is_empty() {
-            for (device, _) in self
-                .config("autoconnect")
-                .value("services", Vec::<(String, String)>::new())
-            {
-                let Some((path, props)) = self.find_device(&device) else {
-                    continue;
-                };
-                if !is_iphone(&props)
+        if self.enabled("ANCS") && !owner.is_empty() {
+            for (path, props) in self.devices() {
+                if !get::<bool>(&props, "Paired")
                     || !get::<bool>(&props, "Trusted")
                     || get::<bool>(&props, "Blocked")
                     || !self.autoconnect_allowed(&path, &props)
+                    || !(is_iphone(&props)
+                        || get::<Vec<String>>(&props, "UUIDs")
+                            .iter()
+                            .any(|uuid| uuid.eq_ignore_ascii_case(ANCS)))
                 {
                     continue;
                 }
                 if let Some(adapter) = props
                     .get("Adapter")
-                    .and_then(|v| v.get::<glib::variant::ObjectPath>())
-                    .filter(|p| {
-                        self.properties(p.as_str(), ADAPTER)
-                            .is_some_and(|p| get::<bool>(&p, "Powered"))
+                    .and_then(|value| value.get::<glib::variant::ObjectPath>())
+                    .filter(|adapter| {
+                        self.properties(adapter.as_str(), ADAPTER)
+                            .is_some_and(|props| get::<bool>(&props, "Powered"))
+                            && self.properties(adapter.as_str(), MANAGER).is_some()
                     })
                 {
                     wanted.insert(adapter.to_string());
@@ -212,10 +211,6 @@ impl App {
             }
         }
         self.autoconnect_adverts
-            .unavailable
-            .borrow_mut()
-            .retain(|adapter| wanted.contains(adapter));
-        self.autoconnect_adverts
             .slow
             .borrow_mut()
             .retain(|adapter| wanted.contains(adapter));
@@ -228,21 +223,6 @@ impl App {
             {
                 continue;
             }
-            if self.properties(&adapter, MANAGER).is_none() {
-                if self
-                    .autoconnect_adverts
-                    .unavailable
-                    .borrow_mut()
-                    .insert(adapter.clone())
-                {
-                    eprintln!("iPhone auto-connect: LE advertising is unavailable on {adapter}; no polling fallback.");
-                }
-                continue;
-            }
-            self.autoconnect_adverts
-                .unavailable
-                .borrow_mut()
-                .remove(&adapter);
             let id = self.autoconnect_adverts.next.get().wrapping_add(1);
             self.autoconnect_adverts.next.set(id);
             let interval = if self.autoconnect_adverts.slow.borrow().contains(&adapter) {
