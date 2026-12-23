@@ -67,8 +67,10 @@ dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/de
 ## Bluetooth clipboard sharing
 
 On two Linux hosts running blueman.rs, bond and trust each host on the other,
-then connect over authenticated Bluetooth Classic. Open the connected device's
-submenu and select **Share clipboard** to send text or a PNG image up to 8 MiB.
+then connect over authenticated Bluetooth Classic. The applet advertises its
+clipboard service over Bluetooth SDP. **Share clipboard** and **Auto share
+clipboard** are available under connected, trusted devices that advertise the
+service. Select **Share clipboard** to send text or a PNG image up to 8 MiB.
 The applet asks for sender confirmation above one estimated second, using
 64 KiB/s as the estimated transfer rate. Clipboard sharing uses Bluetooth
 directly and works with Wi-Fi off.

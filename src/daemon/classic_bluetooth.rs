@@ -8,6 +8,8 @@ use std::{
 const SOL_BLUETOOTH: libc::c_int = 274;
 const BT_SECURITY: libc::c_int = 4;
 const BT_SECURITY_HIGH: u8 = 3;
+const BT_SECURITY_LOW: u8 = 1;
+const SDP_PSM: u16 = 1;
 
 pub(super) struct Peer {
     pub local: String,
@@ -62,7 +64,7 @@ impl SocketAddress {
     }
 }
 
-fn socket(local: &str, psm: u16) -> io::Result<OwnedFd> {
+fn socket(local: &str, psm: u16, level: u8) -> io::Result<OwnedFd> {
     let local = SocketAddress::new(local, psm)?;
     let fd = unsafe {
         libc::socket(
@@ -76,7 +78,7 @@ fn socket(local: &str, psm: u16) -> io::Result<OwnedFd> {
     }
     let socket = unsafe { OwnedFd::from_raw_fd(fd) };
     // level, key_size, mic_len. Older kernels accept the first two bytes.
-    let security = [BT_SECURITY_HIGH, 0];
+    let security = [level, 0];
     if unsafe { libc::setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, security.as_ptr().cast(), 2) } < 0
         || unsafe { libc::bind(fd, local.as_ptr(), SocketAddress::len()) } < 0
     {
@@ -144,7 +146,7 @@ pub(super) fn trusted_bond(device: &Properties) -> bool {
 }
 
 pub(super) fn listen(local: &str, psm: u16) -> io::Result<OwnedFd> {
-    let fd = socket(local, psm)?;
+    let fd = socket(local, psm, BT_SECURITY_HIGH)?;
     if unsafe { libc::listen(fd.as_raw_fd(), 4) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -152,8 +154,16 @@ pub(super) fn listen(local: &str, psm: u16) -> io::Result<OwnedFd> {
 }
 
 pub(super) fn connect(peer: &Peer, psm: u16) -> io::Result<(OwnedFd, bool)> {
+    connect_l2cap(peer, psm, BT_SECURITY_HIGH)
+}
+
+pub(super) fn connect_sdp(peer: &Peer) -> io::Result<(OwnedFd, bool)> {
+    connect_l2cap(peer, SDP_PSM, BT_SECURITY_LOW)
+}
+
+fn connect_l2cap(peer: &Peer, psm: u16, level: u8) -> io::Result<(OwnedFd, bool)> {
     let remote = SocketAddress::new(&peer.remote, psm)?;
-    let socket = socket(&peer.local, 0)?;
+    let socket = socket(&peer.local, 0, level)?;
     if unsafe { libc::connect(socket.as_raw_fd(), remote.as_ptr(), SocketAddress::len()) } == 0 {
         return Ok((socket, false));
     }

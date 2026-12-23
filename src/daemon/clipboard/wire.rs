@@ -75,7 +75,7 @@ pub(super) async fn timeout<T>(
     .await
 }
 
-async fn ready(socket: &OwnedFd, condition: glib::IOCondition) {
+pub(super) async fn ready(socket: &OwnedFd, condition: glib::IOCondition) {
     let fd = socket.as_raw_fd();
     glib::SourceFuture::new(move |sender| {
         let mut sender = Some(sender);
@@ -137,7 +137,7 @@ async fn packet_io(
     }
 }
 
-async fn send(socket: &OwnedFd, packet: &[u8]) -> io::Result<()> {
+pub(super) async fn send(socket: &OwnedFd, packet: &[u8]) -> io::Result<()> {
     timeout(
         IO_TIMEOUT,
         packet_io(socket, glib::IOCondition::OUT, packet.len(), || unsafe {

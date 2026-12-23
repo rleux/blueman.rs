@@ -1,3 +1,4 @@
+mod discovery;
 mod wire;
 
 use super::{classic_bluetooth, *};
@@ -18,6 +19,8 @@ pub(super) struct Sharing {
     generation: Cell<u64>,
     owner: RefCell<String>,
     listeners: RefCell<BTreeMap<String, Listener>>,
+    profile: RefCell<Option<gio::RegistrationId>>,
+    discoveries: RefCell<BTreeMap<String, discovery::Discovery>>,
     auto: RefCell<BTreeSet<String>>,
     auto_tasks: RefCell<BTreeMap<String, glib::JoinHandle<()>>>,
     receive_allowed: RefCell<BTreeSet<String>>,
@@ -176,9 +179,13 @@ impl App {
             task.abort();
         }
         self.clipboard.listeners.borrow_mut().clear();
+        self.clipboard.discoveries.borrow_mut().clear();
+        if let Some(profile) = self.clipboard.profile.borrow_mut().take() {
+            let _ = self.system.unregister_object(profile);
+        }
     }
 
-    pub(super) fn update_clipboard(&self) {
+    pub(super) fn update_clipboard(self: &Rc<Self>) {
         if self.clipboard.clipboard.borrow().is_none() {
             return;
         }
@@ -205,7 +212,7 @@ impl App {
             let keep = self.clipboard.auto.borrow().contains(path)
                 && self
                     .properties(path, DEVICE)
-                    .is_some_and(|p| trusted_bond(&p));
+                    .is_some_and(|p| trusted_bond(&p) && self.clipboard_supported(path, &p));
             if !keep {
                 task.abort();
             }
@@ -267,10 +274,25 @@ impl App {
             };
             listeners.insert(path, Listener { address, source });
         }
+        if self.clipboard.profile.borrow().is_none()
+            && listeners.values().any(|listener| listener.source.is_some())
+        {
+            match discovery::register(self, owner) {
+                Ok(profile) => *self.clipboard.profile.borrow_mut() = Some(profile),
+                Err(error) => {
+                    crate::logging::write(4, format!("Clipboard SDP advertisement: {error}"));
+                }
+            }
+        }
+        drop(listeners);
+        self.update_clipboard_discovery();
     }
 
     pub(super) fn clipboard_rows(&self, path: &str, props: &Properties) -> Vec<Row> {
-        if self.clipboard.clipboard.borrow().is_none() || !trusted_bond(props) {
+        if self.clipboard.clipboard.borrow().is_none()
+            || !trusted_bond(props)
+            || !self.clipboard_supported(path, props)
+        {
             return Vec::new();
         }
         let mut share = Row::new(
@@ -301,9 +323,11 @@ impl App {
     pub(super) fn set_auto_clipboard(self: &Rc<Self>, path: &str, enabled: bool) -> Result<()> {
         if enabled {
             if !self.clipboard.watches_changes.get()
-                || !self
-                    .properties(path, DEVICE)
-                    .is_some_and(|props| trusted_bond(&props) && get::<bool>(&props, "Connected"))
+                || !self.properties(path, DEVICE).is_some_and(|props| {
+                    trusted_bond(&props)
+                        && get::<bool>(&props, "Connected")
+                        && self.clipboard_supported(path, &props)
+                })
             {
                 return Err("Automatic clipboard sharing requires a trusted, connected peer and clipboard change notifications".into());
             }
@@ -325,10 +349,11 @@ impl App {
             task.abort();
         }
         for path in self.clipboard.auto.borrow().iter() {
-            if !self
-                .properties(path, DEVICE)
-                .is_some_and(|p| trusted_bond(&p) && get::<bool>(&p, "Connected"))
-            {
+            if !self.properties(path, DEVICE).is_some_and(|p| {
+                trusted_bond(&p)
+                    && get::<bool>(&p, "Connected")
+                    && self.clipboard_supported(path, &p)
+            }) {
                 continue;
             }
             let app = self.clone();
@@ -418,6 +443,12 @@ impl App {
     }
 
     pub(super) async fn share_clipboard(&self, path: &str, automatic: Option<u64>) -> Result<()> {
+        if !self
+            .properties(path, DEVICE)
+            .is_some_and(|props| self.clipboard_supported(path, &props))
+        {
+            return Err("The peer does not advertise Bluetooth clipboard sharing".into());
+        }
         if !self.clipboard.sending.borrow_mut().insert(path.into()) {
             return Err("A clipboard transfer to this device is already in progress".into());
         }
@@ -439,6 +470,7 @@ impl App {
                 && self.properties(path, DEVICE).is_some_and(|props| {
                     get::<String>(&props, "Address").eq_ignore_ascii_case(&peer.remote)
                         && trusted_bond(&props)
+                        && self.clipboard_supported(path, &props)
                 })
         };
         let current = || {

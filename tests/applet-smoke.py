@@ -25,6 +25,7 @@ ANCS = "--ancs" in sys.argv or BLE_PAIRING
 MPRIS_MULTI = "--mpris-multi" in sys.argv
 AMS = "--ams" in sys.argv or MPRIS_MULTI or BLE_PAIRING
 SEND_FILES_MENU = "--send-files-menu" in sys.argv
+CLIPBOARD_UUID = "e53ec5af-85f2-4c73-b037-a6c82d34fda7"
 LIFECYCLE = "--lifecycle" in sys.argv
 NAP = "--nap" in sys.argv
 AUTO_RECEIVE = "--airdrop-auto" in sys.argv or "--airdrop-auto-unavailable" in sys.argv
@@ -334,6 +335,17 @@ def session_locked(locked):
 def method(connection, sender, path, interface, member, parameters, invocation):
     args = parameters.unpack()
     calls.append((member, args))
+    if interface == "org.bluez.ProfileManager1" and member == "RegisterProfile":
+        profile_path, uuid, options = args
+        assert profile_path == "/org/blueman/Applet/Clipboard"
+        assert uuid == CLIPBOARD_UUID
+        assert options["Role"] == "server" and "PSM" not in options
+        record = ET.fromstring(options["ServiceRecord"])
+        assert record.find("./attribute[@id='0x0001']/sequence/uuid").get("value") == uuid
+        psm = record.find("./attribute[@id='0x0004']/sequence/sequence/uint16")
+        assert psm.get("value") == "0xd0b9"
+        invocation.return_value(v("()", ()))
+        return
     if PROXIMITY_LOCK and path in (LOGIN_PATH, LOGIN_SESSION):
         if member == 'GetUser':
             assert args == (os.geteuid(),), args
@@ -902,6 +914,7 @@ if LIFECYCLE:
     register("/StatusNotifierWatcher", watcher, m("RegisterStatusNotifierItem", ["s"]))
 register("/", "org.freedesktop.DBus.ObjectManager", m("GetManagedObjects", outputs=["a{oa{sa{sv}}}"]))
 register("/org/bluez", "org.bluez.AgentManager1", m("RegisterAgent", ["o", "s"]) + m("RequestDefaultAgent", ["o"]) + m("UnregisterAgent", ["o"]))
+register("/org/bluez", "org.bluez.ProfileManager1", m("RegisterProfile", ["o", "s", "a{sv}"]))
 register("/org/bluez/obex", "org.bluez.obex.AgentManager1", m("RegisterAgent", ["o"]) + m("UnregisterAgent", ["o"]))
 register("/org/freedesktop/Notifications", "org.freedesktop.Notifications", m("Notify", ["s", "u", "s", "s", "s", "as", "a{sv}", "i"], ["u"]) + m("CloseNotification", ["u"]))
 register("/org/blueman/mechanism", "org.blueman.Mechanism", m("SetRfkillState", ["b"])
@@ -1869,8 +1882,12 @@ def worker():
             assert not clipboard_rows(), "untrusted device advertised clipboard sharing"
             for key, value in [("Bonded", v("b", True)), ("Trusted", v("b", True))]:
                 prop_set(None, None, SECOND_PHONE, "org.bluez.Device1", key, value)
+            assert not clipboard_rows(), "trusted peer without the service advertised clipboard actions"
+            opp_uuid = "00001105-0000-1000-8000-00805f9b34fb"
+            prop_set(None, None, SECOND_PHONE, "org.bluez.Device1", "UUIDs",
+                     v("as", [opp_uuid, CLIPBOARD_UUID.upper()]))
             wait(lambda: len(clipboard_rows()) == 2,
-                 "stale bearer state hid the trusted device's clipboard rows")
+                 "advertised service did not show clipboard rows with stale bearer state")
             auto = "Auto share clipboard"
             assert not clipboard_rows()[auto]["toggle_state"], "automatic sharing started enabled"
             activate("File phone", auto)
@@ -1880,6 +1897,8 @@ def worker():
             prop_set(None, None, SECOND_PHONE, "org.bluez.Device1", "Trusted", v("b", True))
             wait(lambda: bool(clipboard_rows()), "retrusted device did not regain clipboard actions")
             assert not clipboard_rows()[auto]["toggle_state"], "trust revocation kept automatic sharing enabled"
+            prop_set(None, None, SECOND_PHONE, "org.bluez.Device1", "UUIDs", v("as", [opp_uuid]))
+            wait(lambda: not clipboard_rows(), "peer without the clipboard service kept clipboard actions")
             prop_set(None, None, SECOND_ADAPTER, "org.bluez.Adapter1", "Powered", v("b", False))
             wait(lambda: sends("File phone") and not sends("File phone")[0]["sensitive"], "send-files stayed enabled on an unpowered target adapter")
             assert sends("Test mouse")[0]["sensitive"], "an unrelated powered-off adapter disabled file sending"
