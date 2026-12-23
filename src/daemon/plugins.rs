@@ -23,6 +23,10 @@ impl App {
         }) {
             settings.connect_changed(None, move |_, key| {
                 with_app(|app| {
+                    if name == "general" && key == "symbolic-status-icons" {
+                        app.refresh_status();
+                        return;
+                    }
                     let networking = app.enabled("Networking");
                     if key == "plugin-list" {
                         app.read_enabled();
@@ -158,13 +162,13 @@ impl App {
             |_, _, _| {
                 with_app(|app| {
                     app.tray.borrow_mut().take();
-                    app.refresh();
+                    app.refresh_status();
                 })
             },
             |_, _| {
                 with_app(|app| {
                     app.tray.borrow_mut().take();
-                    app.refresh();
+                    app.refresh_status();
                 })
             },
         );

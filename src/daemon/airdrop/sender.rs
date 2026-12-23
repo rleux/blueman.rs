@@ -1,5 +1,5 @@
 //! Outgoing AirDrop discovery and transfers on an owned worker thread.
-use super::discovery::{find_receiver, Interface, Lease};
+use super::discovery::{find_receiver, list_receivers, Interface, Lease, Listed};
 use owly_airdrop::{
     driver::sender::{Event as TransferEvent, Payload, Sender},
     proto::sender::{Config, Outcome},
@@ -7,22 +7,16 @@ use owly_airdrop::{
 use std::{io, path::PathBuf, time::Duration};
 
 pub enum Event {
-    RecipientFound {
-        peer: String,
-        address: std::net::SocketAddrV6,
-    },
+    Recipients(Vec<(String, std::net::SocketAddrV6)>),
     Asking,
-    Progress {
-        bytes: u64,
-        total: u64,
-    },
+    Progress { bytes: u64, total: u64 },
     Finished(Result<Outcome, String>),
     Canceled,
 }
 
 pub struct Worker {
     cancel: tokio::sync::watch::Sender<bool>,
-    confirmation: Option<tokio::sync::oneshot::Sender<bool>>,
+    confirmation: Option<tokio::sync::oneshot::Sender<Option<usize>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -30,7 +24,7 @@ impl Worker {
     pub fn start(
         interface: String,
         local_name: String,
-        peer: String,
+        peer: Option<String>,
         files: Vec<PathBuf>,
     ) -> io::Result<(Self, futures_channel::mpsc::UnboundedReceiver<Event>)> {
         let (cancel, mut canceled) = tokio::sync::watch::channel(false);
@@ -66,9 +60,9 @@ impl Worker {
         ))
     }
 
-    pub fn confirm(&mut self, accepted: bool) {
+    pub fn confirm(&mut self, selected: Option<usize>) {
         if let Some(reply) = self.confirmation.take() {
-            let _ = reply.send(accepted);
+            let _ = reply.send(selected);
         }
     }
 
@@ -93,10 +87,10 @@ impl Drop for Worker {
 async fn send(
     interface: &str,
     local_name: String,
-    peer: String,
+    peer: Option<String>,
     files: Vec<PathBuf>,
     events: &futures_channel::mpsc::UnboundedSender<Event>,
-    confirmation: tokio::sync::oneshot::Receiver<bool>,
+    confirmation: tokio::sync::oneshot::Receiver<Option<usize>>,
 ) -> io::Result<Outcome> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let iface = Interface::lookup(interface)?;
@@ -112,11 +106,15 @@ async fn send(
         local_name,
         owly_airdrop::proto::mdns::service_id(tag),
     ))?;
-    let lease = Lease::find(interface).await.map_err(io::Error::other)?;
-    let target = find_receiver(&iface, &sender, &lease, &peer, Duration::from_secs(30)).await?;
-    if !confirm_recipient(peer, target.addr, events, confirmation).await {
+    let receivers = if let Some(peer) = peer {
+        let lease = Lease::find(interface).await.map_err(io::Error::other)?;
+        vec![find_receiver(&iface, &sender, &lease, &peer, Duration::from_secs(30)).await?]
+    } else {
+        list_receivers(&iface, &sender).await?
+    };
+    let Some(target) = choose_recipient(&receivers, events, confirmation).await else {
         return Ok(Outcome::Declined);
-    }
+    };
     let (progress, mut updates) = tokio::sync::mpsc::unbounded_channel();
     let transfer = sender.send(target.addr, &payload, target.flags, Some(progress));
     tokio::pin!(transfer);
@@ -135,19 +133,20 @@ async fn send(
     Ok(outcome)
 }
 
-async fn confirm_recipient(
-    peer: String,
-    address: std::net::SocketAddrV6,
+async fn choose_recipient<'a>(
+    receivers: &'a [Listed],
     events: &futures_channel::mpsc::UnboundedSender<Event>,
-    confirmation: tokio::sync::oneshot::Receiver<bool>,
-) -> bool {
-    if events
-        .unbounded_send(Event::RecipientFound { peer, address })
-        .is_err()
-    {
-        return false;
-    }
-    confirmation.await.unwrap_or(false)
+    confirmation: tokio::sync::oneshot::Receiver<Option<usize>>,
+) -> Option<&'a Listed> {
+    events
+        .unbounded_send(Event::Recipients(
+            receivers
+                .iter()
+                .map(|peer| (peer.name.clone(), peer.addr))
+                .collect(),
+        ))
+        .ok()?;
+    receivers.get(confirmation.await.ok()??)
 }
 
 #[cfg(test)]
@@ -157,31 +156,41 @@ mod tests {
     #[test]
     fn recipient_gate_requires_explicit_acceptance() {
         use futures_util::StreamExt;
-        for answer in [Some(true), Some(false), None] {
+        let receivers = [
+            Listed {
+                name: "Linux A".into(),
+                addr: "[fe80::1%1]:8771".parse().unwrap(),
+                flags: 0,
+            },
+            Listed {
+                name: "Linux B".into(),
+                addr: "[fe80::2%1]:8771".parse().unwrap(),
+                flags: 0,
+            },
+        ];
+        for answer in [Some(Some(1)), Some(Some(2)), Some(None), None] {
             futures_lite::future::block_on(async {
                 let (events, mut output) = futures_channel::mpsc::unbounded();
                 let (reply, confirmation) = tokio::sync::oneshot::channel();
-                let address = "[fe80::1%1]:8770".parse().unwrap();
-                let mut gate = Box::pin(confirm_recipient(
-                    "Phone".into(),
-                    address,
-                    &events,
-                    confirmation,
-                ));
+                let mut gate = Box::pin(choose_recipient(&receivers, &events, confirmation));
                 assert!(futures_lite::future::poll_once(gate.as_mut())
                     .await
                     .is_none());
-                assert!(matches!(
-                    output.next().await,
-                    Some(Event::RecipientFound { .. })
-                ));
+                assert!(
+                    matches!(output.next().await, Some(Event::Recipients(peers)) if peers.len() == 2)
+                );
                 match answer {
-                    Some(accepted) => {
-                        reply.send(accepted).unwrap();
-                    }
+                    Some(selected) => reply.send(selected).unwrap(),
                     None => drop(reply),
                 }
-                assert_eq!(gate.await, answer == Some(true));
+                assert_eq!(
+                    gate.await.map(|p| p.name.as_str()),
+                    if answer == Some(Some(1)) {
+                        Some("Linux B")
+                    } else {
+                        None
+                    }
+                );
             });
         }
     }
@@ -192,7 +201,7 @@ mod tests {
         let (mut worker, mut events) = Worker::start(
             "missing-awdl".into(),
             "Bluetooth host".into(),
-            "Test phone".into(),
+            Some("Test phone".into()),
             vec![PathBuf::from("test-file")],
         )
         .unwrap();

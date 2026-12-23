@@ -122,10 +122,15 @@ impl App {
         self.extensions.profiles.borrow().prune();
     }
 
-    pub fn extension_value(self: &Rc<Self>, path: &str, interface: &str, changed: &Properties) {
-        self.ams_value(path, interface, changed);
+    pub fn extension_value(
+        self: &Rc<Self>,
+        path: &str,
+        interface: &str,
+        changed: &Properties,
+    ) -> bool {
+        let ams_changed = self.ams_value(path, interface, changed);
         self.ancs_value(path, interface, changed);
-        self.edifier_value(path, interface, changed);
+        self.edifier_value(path, interface, changed) || ams_changed
     }
 
     pub fn extension_rows(&self) -> Vec<(String, Row)> {

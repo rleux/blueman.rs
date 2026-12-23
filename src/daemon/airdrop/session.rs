@@ -4,7 +4,7 @@ use super::*;
 #[derive(Clone, Copy)]
 enum Start<'a> {
     Menu,
-    Send(&'a str),
+    Send(Option<&'a str>),
     Receive(&'a str),
 }
 
@@ -16,6 +16,7 @@ pub(in crate::daemon) struct Session {
     automatic: bool,
     idle: RefCell<Option<glib::SourceId>>,
     stopping: Cell<bool>,
+    offer: RefCell<Option<(u64, gtk::MessageDialog)>>,
     incoming: RefCell<HashMap<u64, super::progress::Progress>>,
 }
 
@@ -23,6 +24,23 @@ impl Session {
     fn cancel_idle(&self) {
         if let Some(timer) = self.idle.borrow_mut().take() {
             timer.remove();
+        }
+    }
+
+    fn cancel_offer(&self, id: Option<u64>) {
+        let dialog = {
+            let mut offer = self.offer.borrow_mut();
+            if offer
+                .as_ref()
+                .is_some_and(|(current, _)| id.is_none_or(|id| id == *current))
+            {
+                offer.take().map(|(_, dialog)| dialog)
+            } else {
+                None
+            }
+        };
+        if let Some(dialog) = dialog {
+            dialog.response(gtk::ResponseType::Cancel);
         }
     }
 
@@ -64,23 +82,19 @@ impl Drop for Session {
 }
 
 impl App {
-    fn connected_airdrop_adapter(&self, start: Start<'_>) -> Option<String> {
-        let adapter = |props: &Properties| {
-            if !get::<bool>(props, "Connected")
-                || get::<bool>(props, "Blocked")
-                || !supports_airdrop(props)
-            {
-                return None;
-            }
-            let path = props.get("Adapter")?.get::<glib::variant::ObjectPath>()?;
-            self.properties(path.as_str(), ADAPTER)
-                .filter(|props| get::<bool>(props, "Powered"))?;
-            Some(path.to_string())
+    fn airdrop_setup_adapter(&self, start: Start<'_>) -> Option<String> {
+        let peer = match start {
+            Start::Menu | Start::Send(None) => return self.airdrop_adapter(),
+            Start::Send(Some(peer)) | Start::Receive(peer) => peer,
         };
-        match start {
-            Start::Menu => self.devices().iter().find_map(|(_, props)| adapter(props)),
-            Start::Send(peer) | Start::Receive(peer) => adapter(&self.properties(peer, DEVICE)?),
+        let props = self.properties(peer, DEVICE)?;
+        if get::<bool>(&props, "Blocked") || !supports_airdrop(&props) {
+            return None;
         }
+        let path = props.get("Adapter")?.get::<glib::variant::ObjectPath>()?;
+        self.properties(path.as_str(), ADAPTER)
+            .filter(|props| get::<bool>(props, "Powered"))?;
+        Some(path.to_string())
     }
 
     pub(in crate::daemon) fn watch_airdrop_service(self: &Rc<Self>) {
@@ -171,7 +185,7 @@ impl App {
             && self.airdrop.confirmation.borrow().is_none()
             && (current.is_some()
                 || (self.airdrop.daemon_available.get()
-                    && self.connected_airdrop_adapter(Start::Menu).is_some()));
+                    && self.airdrop_setup_adapter(Start::Menu).is_some()));
         row.tooltip = Some(if let Some(session) = current.as_ref() {
             if session.stopping.get() {
                 if session.concurrent {
@@ -191,8 +205,8 @@ impl App {
             }
         } else if !self.airdrop.daemon_available.get() {
             "The AirDrop radio service is unavailable. Install airdrop-radio with its system D-Bus activation service.".into()
-        } else if self.connected_airdrop_adapter(Start::Menu).is_none() {
-            "Connect an AirDrop-compatible device before enabling AirDrop mode.".into()
+        } else if self.airdrop_setup_adapter(Start::Menu).is_none() {
+            "Turn on a Bluetooth adapter that supports LE advertising to use AirDrop.".into()
         } else if let Some(error) = self.airdrop.error.borrow().as_ref() {
             error.clone()
         } else {
@@ -223,9 +237,7 @@ impl App {
 
     pub(in crate::daemon) fn auto_receive_airdrop(self: &Rc<Self>, peer: &str) {
         if !self.enabled("AirDrop")
-            || self
-                .connected_airdrop_adapter(Start::Receive(peer))
-                .is_none()
+            || self.airdrop_setup_adapter(Start::Receive(peer)).is_none()
             || self.airdrop.preparing.get()
             || self.airdrop.session.borrow().is_some()
             || self
@@ -312,8 +324,8 @@ impl App {
         {
             glib::timeout_future(std::time::Duration::from_millis(100)).await;
         }
-        if self.connected_airdrop_adapter(start).is_none() {
-            return Err("No AirDrop-compatible device is connected for this request".into());
+        if self.airdrop_setup_adapter(start).is_none() {
+            return Err("No powered Bluetooth adapter or AirDrop advertisement is available for this request".into());
         }
         if self.airdrop_interface().is_some() {
             return Ok(());
@@ -337,8 +349,11 @@ impl App {
                     && matches!(report["status"].as_str(), Some("tested" | "untested"))
                     && report["missing"].as_array().is_some_and(Vec::is_empty);
                 if !concurrent {
-                    if self.connected_airdrop_adapter(start).is_none() {
-                        return Err("The AirDrop device disconnected during setup".into());
+                    if matches!(start, Start::Receive(_)) {
+                        return Err("Turn on AirDrop mode manually to allow exclusive Wi-Fi use".into());
+                    }
+                    if self.airdrop_setup_adapter(start).is_none() {
+                        return Err("The Bluetooth adapter or AirDrop peer is no longer available".into());
                     }
                     let dialog = gtk::MessageDialog::builder().title("Enable AirDrop?")
                         .text("AirDrop requires temporarily disconnecting Wi-Fi")
@@ -361,8 +376,8 @@ impl App {
                 if self.airdrop.setup_generation.get() != generation || !self.enabled("AirDrop") {
                     return Err("AirDrop setup canceled".into());
                 }
-                let adapter = self.connected_airdrop_adapter(start)
-                    .ok_or("The AirDrop device disconnected during setup")?;
+                let adapter = self.airdrop_setup_adapter(start)
+                    .ok_or("The Bluetooth adapter or AirDrop peer is no longer available")?;
                 self.begin_airdrop_session(concurrent, &adapter, matches!(start, Start::Receive(_)))?;
             }
             loop {
@@ -409,6 +424,7 @@ impl App {
             idle: RefCell::new(None),
             interface: RefCell::new(None),
             stopping: Cell::new(false),
+            offer: RefCell::new(None),
             incoming: RefCell::new(HashMap::new()),
         });
         *self.airdrop.session.borrow_mut() = Some(session.clone());
@@ -426,19 +442,8 @@ impl App {
                         session.auto_stop_after(180);
                         app.refresh();
                     }
-                    Some(Event::Started { id }) if !session.stopping.get() => {
-                        session.cancel_idle();
-                        let worker = session.worker.clone();
-                        let progress = super::progress::Progress::new(
-                            &app.session,
-                            "AirDrop receiving",
-                            move || {
-                                worker.borrow().cancel(id);
-                            },
-                        );
-                        progress.update("Accepting the incoming transfer…", None);
-                        session.incoming.borrow_mut().insert(id, progress);
-                        app.refresh();
+                    Some(Event::Offer(request)) => {
+                        app.offer_airdrop(&session, request);
                     }
                     Some(Event::Progress { id, bytes, total }) => {
                         if let Some(progress) = session.incoming.borrow().get(&id) {
@@ -460,6 +465,7 @@ impl App {
                         app.refresh();
                     }
                     Some(Event::TransferFinished { id, error }) => {
+                        session.cancel_offer(Some(id));
                         let progress = session.incoming.borrow_mut().remove(&id);
                         if let Some(progress) = progress {
                             session.auto_stop_after(180);
@@ -479,10 +485,11 @@ impl App {
                         app.refresh();
                     }
                     Some(Event::Finished(result)) => break result,
-                    Some(Event::Ready { .. } | Event::Started { .. }) => {}
+                    Some(Event::Ready { .. }) => {}
                     None => break Err("AirDrop worker ended unexpectedly".into()),
                 }
             };
+            session.cancel_offer(None);
             let current = app
                 .airdrop
                 .session
@@ -519,6 +526,68 @@ impl App {
         Ok(())
     }
 
+    fn offer_airdrop(
+        self: &Rc<Self>,
+        session: &Rc<Session>,
+        request: owly_airdrop::driver::receiver::Request,
+    ) {
+        if session.stopping.get() || session.offer.borrow().is_some() {
+            return; // Dropping the request declines it.
+        }
+        let id = request.id;
+        let peer = request.peer;
+        let name: String = request
+            .ask
+            .sender_computer_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(100)
+            .collect();
+        let dialog = gtk::MessageDialog::builder()
+            .title("Incoming AirDrop")
+            .text(format!("Accept an AirDrop from {name}?"))
+            .secondary_text(format!(
+                "Verify the sender before accepting. AWDL endpoint {peer}"
+            ))
+            .message_type(gtk::MessageType::Question)
+            .build();
+        dialog.add_buttons(&[
+            ("Decline", gtk::ResponseType::Cancel),
+            ("_Accept", gtk::ResponseType::Accept),
+        ]);
+        let request = RefCell::new(Some(request));
+        let weak = Rc::downgrade(session);
+        dialog.connect_response(move |dialog, response| {
+            let request = request.borrow_mut().take();
+            if let Some(session) = weak.upgrade() {
+                session.offer.borrow_mut().take();
+                if let Some(request) = request
+                    .filter(|_| response == gtk::ResponseType::Accept && !session.stopping.get())
+                {
+                    with_app(|app| {
+                        session.cancel_idle();
+                        let worker = session.worker.clone();
+                        let progress = super::progress::Progress::new(
+                            &app.session,
+                            "AirDrop receiving",
+                            move || worker.borrow().cancel(id),
+                        );
+                        progress.update("Accepting the incoming transfer…", None);
+                        session.incoming.borrow_mut().insert(id, progress);
+                        request.accept();
+                        app.refresh();
+                    });
+                }
+            }
+            dialog.hide();
+            let dialog = dialog.clone();
+            glib::idle_add_local_once(move || dismiss(&dialog));
+        });
+        *session.offer.borrow_mut() = Some((id, dialog.clone()));
+        dialog.show();
+        dialog.present();
+    }
+
     pub(in crate::daemon) fn end_airdrop_session(&self) {
         self.airdrop
             .setup_generation
@@ -536,23 +605,38 @@ impl App {
         if let Some(child) = self.airdrop.sender.borrow().as_ref() {
             child.borrow().stop();
         }
-        if let Some(session) = self.airdrop.session.borrow().as_ref() {
+        let session = self.airdrop.session.borrow().clone();
+        if let Some(session) = session {
             if !session.stopping.replace(true) {
                 session.cancel_idle();
+                session.cancel_offer(None);
                 session.worker.borrow().stop();
             }
         }
     }
 
+    pub(in crate::daemon) fn airdrop_send_row(&self, peer: Option<&str>) -> Row {
+        let mut row = Row::new(
+            if peer.is_some() { 0 } else { 73 << 8 },
+            "Send _files via AirDrop…",
+            "blueman-send-symbolic",
+            Action::SendAirDrop(peer.map(str::to_owned)),
+        );
+        row.sensitive = self.airdrop.daemon_available.get()
+            && self.airdrop_setup_adapter(Start::Send(peer)).is_some()
+            && self.airdrop.sender.borrow().is_none()
+            && !self.airdrop_receiving();
+        row
+    }
+
     pub(in crate::daemon) fn choose_airdrop_files(
         self: &Rc<Self>,
-        peer: &str,
-        props: &Properties,
+        peer: Option<&str>,
     ) -> Result<()> {
-        if self.connected_airdrop_adapter(Start::Send(peer)).is_none() {
-            return Err("The iPhone is no longer connected".into());
+        if !self.enabled("AirDrop") || !self.airdrop_send_row(peer).sensitive {
+            return Err("AirDrop sending is unavailable".into());
         }
-        let peer = peer.to_owned();
+        let peer = peer.map(str::to_owned);
         if self.airdrop.chooser.borrow().is_some() {
             return Err("An AirDrop file chooser is already open".into());
         }
@@ -564,10 +648,13 @@ impl App {
                 "An incoming AirDrop transfer is in progress. Wait until it finishes.".into(),
             );
         }
-        let name = get::<String>(props, "Name");
-        if name.is_empty() {
-            return Err("The iPhone has no Bluetooth name to match to an AirDrop receiver".into());
-        }
+        let name = peer
+            .as_deref()
+            .and_then(|path| self.properties(path, DEVICE))
+            .and_then(|props| {
+                let name = get::<String>(&props, "Name");
+                (!name.trim().is_empty()).then_some(name)
+            });
         let chooser = gtk::FileChooserNative::new(
             Some("Send files via AirDrop"),
             None::<&gtk::Window>,
@@ -597,8 +684,8 @@ impl App {
                             if files.is_empty() {
                                 return Ok(());
                             }
-                            app.ensure_airdrop(Start::Send(&peer)).await?;
-                            app.send_airdrop_files(&name, files)
+                            app.ensure_airdrop(Start::Send(peer.as_deref())).await?;
+                            app.send_airdrop_files(name, files)
                         }
                         .await;
                         if let Err(error) = result {
@@ -625,7 +712,7 @@ impl App {
 
     fn send_airdrop_files(
         self: &Rc<Self>,
-        name: &str,
+        name: Option<String>,
         files: Vec<std::path::PathBuf>,
     ) -> Result<()> {
         let interface = self
@@ -655,7 +742,7 @@ impl App {
             .local_name
             .clone();
         let (sender, mut events) =
-            match super::sender::Worker::start(interface, local_name, name.to_owned(), files) {
+            match super::sender::Worker::start(interface, local_name, name.clone(), files) {
                 Ok(worker) => worker,
                 Err(error) => {
                     self.cancel_airdrop();
@@ -666,32 +753,64 @@ impl App {
         *self.airdrop.sender.borrow_mut() = Some(sender.clone());
         self.refresh();
         let app = self.clone();
-        let name = name.to_owned();
         let cancel_sender = sender.clone();
         let progress = super::progress::Progress::new(&self.session, "AirDrop", move || {
             cancel_sender.borrow().stop();
         });
-        progress.update(&format!("Looking for {name}…"), None);
+        let search = name.as_ref().map_or_else(
+            || "Looking for nearby AirDrop receivers…".into(),
+            |name| format!("Looking for {name}…"),
+        );
+        progress.update(&search, None);
         spawn(async move {
             use super::sender::Event;
             use futures_util::StreamExt;
             use owly_airdrop::proto::sender::Outcome;
             let outcome = loop {
                 match events.next().await {
-                    Some(Event::RecipientFound { peer, address }) => {
-                        let dialog = gtk::MessageDialog::builder().title("Confirm AirDrop recipient")
-                            .text(format!("Send files to {peer}?"))
-                            .secondary_text(format!("AirDrop matches receivers by their advertised name. Nearby devices can use the same name. Verify that your intended phone is ready to receive before continuing.\nAWDL endpoint {address}"))
-                            .message_type(gtk::MessageType::Question).build();
+                    Some(Event::Recipients(peers)) => {
+                        let dialog = gtk::MessageDialog::builder()
+                            .title("Confirm AirDrop recipient")
+                            .text("Choose the AirDrop receiver")
+                            .secondary_text(
+                                "Verify the advertised name and endpoint before sending.",
+                            )
+                            .message_type(gtk::MessageType::Question)
+                            .build();
                         dialog.add_buttons(&[
                             ("Cancel", gtk::ResponseType::Cancel),
                             ("_Send", gtk::ResponseType::Accept),
                         ]);
+                        let choices = gtk::ComboBoxText::new();
+                        for (name, address) in &peers {
+                            let name: String =
+                                name.chars().filter(|c| !c.is_control()).take(100).collect();
+                            choices.append_text(&format!("{name} ({address})"));
+                        }
+                        choices.set_active((peers.len() == 1).then_some(0));
+                        dialog.content_area().add(&choices);
+                        choices.show();
+                        dialog.set_response_sensitive(
+                            gtk::ResponseType::Accept,
+                            choices.active().is_some(),
+                        );
+                        let weak = dialog.downgrade();
+                        choices.connect_changed(move |choices| {
+                            if let Some(dialog) = weak.upgrade() {
+                                dialog.set_response_sensitive(
+                                    gtk::ResponseType::Accept,
+                                    choices.active().is_some(),
+                                );
+                            }
+                        });
                         let sender = sender.clone();
                         dialog.connect_response(move |dialog, response| {
-                            sender
-                                .borrow_mut()
-                                .confirm(response == gtk::ResponseType::Accept);
+                            let selection = if response == gtk::ResponseType::Accept {
+                                choices.active().map(|index| index as usize)
+                            } else {
+                                None
+                            };
+                            sender.borrow_mut().confirm(selection);
                             dialog.hide();
                             with_app(|app| {
                                 app.airdrop.confirmation.borrow_mut().take();
@@ -707,10 +826,9 @@ impl App {
                     Some(Event::Asking) => {
                         progress.update("Waiting for the receiver to accept…", None)
                     }
-                    Some(Event::Progress { bytes, total }) => progress.update(
-                        &format!("Sending files to {name}…"),
-                        Some((bytes, Some(total))),
-                    ),
+                    Some(Event::Progress { bytes, total }) => {
+                        progress.update("Sending files via AirDrop…", Some((bytes, Some(total))))
+                    }
                     Some(Event::Finished(result)) => break Some(result),
                     Some(Event::Canceled) => break None,
                     None => break Some(Err("AirDrop sender ended unexpectedly".into())),
@@ -733,9 +851,11 @@ impl App {
             if let Some(error) =
                 failure.filter(|_| !progress.canceled.get() && app.airdrop_interface().is_some())
             {
-                progress.complete("AirDrop send failed",
-                    &format!("Could not send to {name}. Open AirDrop on that iPhone with receiving enabled and retry.\n{}", error),
-                    Vec::new());
+                progress.complete(
+                    "AirDrop send failed",
+                    &format!("Make sure the receiver has AirDrop enabled and retry.\n{error}"),
+                    Vec::new(),
+                );
             } else {
                 drop(progress);
             }

@@ -256,8 +256,23 @@ impl App {
 
     fn refresh(self: &Rc<Self>) {
         self.update_airdrop();
-        let next = self.render();
-        let previous = self.view.replace(next.clone());
+        self.refresh_view(None);
+    }
+
+    fn refresh_status(self: &Rc<Self>) {
+        let menu = self.view.borrow().menu.clone();
+        self.refresh_view(Some(menu));
+    }
+
+    fn refresh_view(&self, menu: Option<Menu>) {
+        let mut next = self.render(menu);
+        let previous = {
+            let mut current = self.view.borrow_mut();
+            if !Rc::ptr_eq(&current.menu, &next.menu) && current.menu == next.menu {
+                next.menu = current.menu.clone();
+            }
+            std::mem::replace(&mut *current, next.clone())
+        };
         self.update_tray(&next, &previous);
         for (changed, interface, signal, parameters) in [
             (
@@ -290,21 +305,18 @@ impl App {
                 "BluetoothStatusChanged",
                 (next.powered,).to_variant(),
             ),
-            (
-                next.menu != previous.menu,
-                "Menu",
-                "MenuChanged",
-                (next
-                    .menu
-                    .iter()
-                    .map(|row| row.wire(true))
-                    .collect::<Vec<_>>(),)
-                    .to_variant(),
-            ),
         ] {
             if changed {
                 self.emit(interface, signal, &parameters);
             }
+        }
+        if !Rc::ptr_eq(&next.menu, &previous.menu) {
+            let rows = next
+                .menu
+                .iter()
+                .map(|row| row.wire(true))
+                .collect::<Vec<_>>();
+            self.emit("Menu", "MenuChanged", &(rows,).to_variant());
         }
     }
 
@@ -358,12 +370,18 @@ impl App {
                                         path.to_string(),
                                         interfaces.clone(),
                                     ));
+                                let battery_only =
+                                    interfaces.len() == 1 && interfaces.contains_key(BATTERY);
                                 let seen = interfaces.get(DEVICE).cloned();
                                 app.objects
                                     .borrow_mut()
                                     .entry(path.to_string())
                                     .or_default()
                                     .extend(interfaces);
+                                if battery_only {
+                                    app.refresh_status();
+                                    return;
+                                }
                                 app.update_autoconnect();
                                 if let Some(props) = seen {
                                     app.connections.observed(&app, path.as_str(), &props);
@@ -397,12 +415,18 @@ impl App {
                                     app.connections.forget(path.as_str());
                                     app.forget_proximity_device(path.as_str());
                                 }
+                                let battery_only =
+                                    interfaces.len() == 1 && interfaces[0] == BATTERY;
                                 if let Some(object) =
                                     app.objects.borrow_mut().get_mut(path.as_str())
                                 {
                                     for interface in interfaces {
                                         object.remove(&interface);
                                     }
+                                }
+                                if battery_only {
+                                    app.refresh_status();
+                                    return;
                                 }
                             }
                         }
@@ -456,10 +480,23 @@ impl App {
                                     | "AdvertisingFlags"
                             )
                         });
-                    let old = if scan_only {
-                        Properties::new()
+                    let air_capability = if scan_only
+                        && app.enabled("AirDrop")
+                        && changed.contains_key("ManufacturerData")
+                    {
+                        app.objects
+                            .borrow()
+                            .get(path)
+                            .and_then(|object| object.get(DEVICE))
+                            .filter(|props| get::<bool>(props, "Connected"))
+                            .map(supports_airdrop)
                     } else {
+                        None
+                    };
+                    let old = if interface == DEVICE && !scan_only {
                         app.properties(path, &interface).unwrap_or_default()
+                    } else {
+                        Properties::new()
                     };
                     {
                         let mut objects = app.objects.borrow_mut();
@@ -473,48 +510,67 @@ impl App {
                             props.remove(key);
                         }
                     }
-                    if interface == ADAPTER
-                        && (changed.contains_key("Powered")
-                            || invalidated.iter().any(|key| key == "Powered"))
-                    {
-                        app.proximity_lock.radio_changed();
-                        app.connections.forget_adapter(path);
-                        app.update_network();
-                    }
-                    if interface == DEVICE {
-                        app.connections.observed(&app, path, &changed);
-                        if scan_only {
+                    if interface == BATTERY {
+                        app.refresh_status();
+                    } else {
+                        if interface == ADAPTER
+                            && (changed.contains_key("Powered")
+                                || invalidated.iter().any(|key| key == "Powered"))
+                        {
+                            app.proximity_lock.radio_changed();
+                            app.connections.forget_adapter(path);
+                            app.update_network();
+                        }
+                        if interface == DEVICE {
+                            app.connections.observed(&app, path, &changed);
+                            if scan_only {
+                                if air_capability
+                                    .is_some_and(|previous| previous != supports_airdrop(&changed))
+                                {
+                                    app.refresh();
+                                }
+                                return;
+                            }
+                            app.observe_ble_pairing(path, &changed);
+                        }
+                        if interface == "org.bluez.GattCharacteristic1"
+                            && invalidated.is_empty()
+                            && changed.len() == 1
+                            && changed.contains_key("Value")
+                        {
+                            if app.extension_value(path, &interface, &changed) {
+                                app.refresh();
+                            }
                             return;
                         }
-                        app.observe_ble_pairing(path, &changed);
-                    }
-                    app.update_ble_pairing();
-                    app.device_changed(path, &interface, &old, &changed);
-                    app.extension_value(path, &interface, &changed);
-                    if interface != "org.bluez.GattCharacteristic1"
-                        || changed.contains_key("Flags")
-                        || changed.contains_key("Notifying")
-                    {
-                        app.update_extensions();
-                    }
-                    app.refresh();
-                    if interface == ADAPTER
-                        && changed.contains_key("Alias")
-                        && app.ble_pairing_adapter().as_deref() != Some(path)
-                    {
-                        app.update_autoconnect_adverts();
-                    }
-                    if (interface == ADAPTER && changed.contains_key("Powered"))
-                        || interface == "org.bluez.LEAdvertisingManager1"
-                        || (interface == DEVICE
-                            && [
-                                "Paired", "Trusted", "Blocked", "Name", "Icon", "Modalias",
-                                "UUIDs", "Adapter",
-                            ]
-                            .iter()
-                            .any(|key| changed.contains_key(*key)))
-                    {
-                        app.update_autoconnect();
+                        app.update_ble_pairing();
+                        app.device_changed(path, &interface, &old, &changed);
+                        app.extension_value(path, &interface, &changed);
+                        if interface != "org.bluez.GattCharacteristic1"
+                            || changed.contains_key("Flags")
+                            || changed.contains_key("Notifying")
+                        {
+                            app.update_extensions();
+                        }
+                        app.refresh();
+                        if interface == ADAPTER
+                            && changed.contains_key("Alias")
+                            && app.ble_pairing_adapter().as_deref() != Some(path)
+                        {
+                            app.update_autoconnect_adverts();
+                        }
+                        if (interface == ADAPTER && changed.contains_key("Powered"))
+                            || interface == "org.bluez.LEAdvertisingManager1"
+                            || (interface == DEVICE
+                                && [
+                                    "Paired", "Trusted", "Blocked", "Name", "Icon", "Modalias",
+                                    "UUIDs", "Adapter",
+                                ]
+                                .iter()
+                                .any(|key| changed.contains_key(*key)))
+                        {
+                            app.update_autoconnect();
+                        }
                     }
                     if !invalidated.is_empty() {
                         let versions: Vec<_> = invalidated
@@ -580,9 +636,13 @@ impl App {
                                 {
                                     current.extend(props);
                                 }
-                                app.update_extensions();
-                                app.update_network();
-                                app.refresh();
+                                if interface == BATTERY {
+                                    app.refresh_status();
+                                } else {
+                                    app.update_extensions();
+                                    app.update_network();
+                                    app.refresh();
+                                }
                             }
                             Ok(())
                         });
@@ -766,7 +826,7 @@ pub fn run() -> Result<()> {
             app.adapters().len(),
             app.devices().len(),
             app.powered(),
-            app.render().menu
+            app.render(None).menu
         );
         return Ok(());
     }

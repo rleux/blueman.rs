@@ -24,9 +24,7 @@ pub enum Event {
     Ready {
         interface: String,
     },
-    Started {
-        id: u64,
-    },
+    Offer(owly_airdrop::driver::receiver::Request),
     Progress {
         id: u64,
         bytes: u64,
@@ -194,10 +192,7 @@ async fn receive(
                 event = input.recv() => event,
             };
             match event {
-                Some(ReceiverEvent::Request(request)) => {
-                    emit(Event::Started { id: request.id })?;
-                    request.accept();
-                }
+                Some(ReceiverEvent::Request(request)) => emit(Event::Offer(request))?,
                 Some(ReceiverEvent::Progress { id, bytes, total }) => {
                     emit(Event::Progress { id, bytes, total })?
                 }

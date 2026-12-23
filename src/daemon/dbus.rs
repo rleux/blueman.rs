@@ -1,5 +1,26 @@
 use super::*;
 
+thread_local! {
+    static STANDARD_START: Rc<Row> = Rc::new(Row::separator(21 << 8));
+    static STANDARD_END: Rc<Row> = Rc::new(Row::separator(51 << 8));
+    static EXIT: Rc<Row> = Rc::new(Row::new(
+        100 << 8, "_Exit", "application-exit-symbolic", Action::Quit,
+    ));
+    static STANDARD_ROWS: [[Rc<Row>; 5]; 2] = [false, true].map(|powered| {
+        [
+            (60, "_Devices…", "bluetooth-symbolic", Action::Manager),
+            (70, "Adap_ters…", "bluetooth-symbolic", Action::Launch("blueman-adapters".into())),
+            (80, "_Local Services…", "document-properties-symbolic", Action::Launch("blueman-services".into())),
+            (85, "_Plugins", "application-x-addon-symbolic", Action::Plugins),
+            (90, "_About", "help-about-symbolic", Action::About),
+        ].map(|(priority, label, icon, action)| {
+            let mut row = Row::new(priority << 8, label, icon, action);
+            row.sensitive = powered || !matches!(priority, 60 | 70);
+            Rc::new(row)
+        })
+    });
+}
+
 const STATUS_API: &str = r#"
 <method name="GetIconName"><arg type="s" direction="out"/></method>
 <method name="GetToolTipTitle"><arg type="s" direction="out"/></method>
@@ -123,7 +144,7 @@ impl App {
                         return Err("menu item is disabled".into());
                     }
                     let row = match indexes.as_slice() {
-                        [_] if row.children.is_empty() => row,
+                        [_] if row.children.is_empty() => row.as_ref(),
                         [_, child] => usize::try_from(*child)
                             .ok()
                             .and_then(|child| row.children.get(child))
@@ -161,12 +182,16 @@ impl App {
         Ok(().to_variant())
     }
 
-    pub fn render(&self) -> View {
+    pub fn render(&self, menu: Option<Menu>) -> View {
         let powered = self.powered();
         let connected: Vec<_> = self
-            .devices()
-            .into_iter()
-            .filter(|(_, props)| get::<bool>(props, "Connected"))
+            .objects
+            .borrow()
+            .iter()
+            .filter_map(|(path, interfaces)| {
+                let props = interfaces.get(DEVICE)?;
+                get::<bool>(props, "Connected").then(|| (path.clone(), props.clone()))
+            })
             .collect();
         let active = self.enabled("ShowConnected") && !connected.is_empty();
         let mut icon = if active {
@@ -220,6 +245,17 @@ impl App {
                 || (self.enabled("KillSwitch")
                     && !self.hard_blocked()
                     && self.rfkill.borrow().values().any(|(soft, _)| *soft)));
+        View {
+            icon,
+            title,
+            text,
+            visible,
+            powered,
+            menu: menu.unwrap_or_else(|| self.render_menu(powered, &connected)),
+        }
+    }
+
+    fn render_menu(&self, powered: bool, connected: &[(String, Properties)]) -> Menu {
         let mut menu = vec![];
         if self.enabled("PowerManager") {
             let mut row = Row::new(
@@ -238,7 +274,7 @@ impl App {
             );
             row.markup = true;
             row.sensitive = !self.hard_blocked() && !self.pending_power.get();
-            menu.push(row);
+            menu.push(Rc::new(row));
         }
         if self.enabled("DiscvManager") {
             if let Some((path, adapter)) = self.default_adapter() {
@@ -258,18 +294,19 @@ impl App {
                     if let Some(name) = self.ble_pairing_name(&path) {
                         row.tooltip = Some(format!("Select {name} in the device's Bluetooth settings to pair over BLE. Confirm matching pairing codes on both devices."));
                     }
-                    menu.push(row);
+                    menu.push(Rc::new(row));
                 }
             }
         }
         if self.enabled("Networking") {
-            menu.push(self.network_sharing_row());
+            menu.push(Rc::new(self.network_sharing_row()));
         }
         if self.enabled("AirDrop") {
-            menu.push(self.airdrop_row());
+            menu.push(Rc::new(self.airdrop_row()));
+            menu.push(Rc::new(self.airdrop_send_row(None)));
         }
         if self.enabled("StandardItems") {
-            menu.push(Row::separator(21 << 8));
+            menu.push(STANDARD_START.with(Rc::clone));
         }
         let mut device_extras = self.extension_rows();
         let mut device_ids = self.device_menu_ids.borrow_mut();
@@ -338,36 +375,23 @@ impl App {
                 device.children.push(Row::separator(0));
             }
             if send_files {
-                let mut send = Row::new(
-                    0,
-                    if air_send {
-                        "Send _files via AirDrop…"
-                    } else {
-                        "Send _Files…"
-                    },
-                    "blueman-send-symbolic",
-                    Action::SendFiles(path.clone()),
-                );
-                send.sensitive = if air_send {
-                    self.airdrop.sender.borrow().is_none() && !self.airdrop_receiving()
-                } else {
-                    props
+                if air_send {
+                    device.children.push(self.airdrop_send_row(Some(path)));
+                }
+                if supports_object_push(props) {
+                    let mut send = Row::new(
+                        0,
+                        "Send _Files…",
+                        "blueman-send-symbolic",
+                        Action::SendFiles(path.clone()),
+                    );
+                    send.sensitive = props
                         .get("Adapter")
                         .and_then(|value| value.get::<glib::variant::ObjectPath>())
                         .and_then(|adapter| self.properties(adapter.as_str(), ADAPTER))
-                        .is_some_and(|adapter| get::<bool>(&adapter, "Powered"))
-                };
-                if air_send {
-                    send.tooltip = Some(if self.airdrop_receiving() {
-                        "An incoming AirDrop transfer is in progress. Wait until it finishes."
-                            .into()
-                    } else if self.airdrop.sender.borrow().is_some() {
-                        "Another AirDrop transfer is in progress.".into()
-                    } else {
-                        "Send via AirDrop to this iPhone. Open AirDrop on the iPhone with receiving enabled.".into()
-                    });
+                        .is_some_and(|adapter| get::<bool>(&adapter, "Powered"));
+                    device.children.push(send);
                 }
-                device.children.push(send);
             }
             if auto_connect {
                 let enabled = self.connections.autoconnect_enabled(self, props);
@@ -408,7 +432,7 @@ impl App {
                     Action::Disconnect(path.clone()),
                 ));
             }
-            menu.push(device);
+            menu.push(Rc::new(device));
         }
         drop(device_ids);
         if self.enabled("RecentConns") {
@@ -468,58 +492,19 @@ impl App {
                 row.children.push(child);
             }
             row.sensitive = powered && !row.children.is_empty();
-            menu.push(row);
+            menu.push(Rc::new(row));
         }
         if self.enabled("StandardItems") {
             if menu.last().is_some_and(|row| row.text.is_some()) {
-                menu.push(Row::separator(51 << 8));
+                menu.push(STANDARD_END.with(Rc::clone));
             }
-            for (priority, label, icon, action) in [
-                (60, "_Devices…", "bluetooth-symbolic", Action::Manager),
-                (
-                    70,
-                    "Adap_ters…",
-                    "bluetooth-symbolic",
-                    Action::Launch("blueman-adapters".into()),
-                ),
-                (
-                    80,
-                    "_Local Services…",
-                    "document-properties-symbolic",
-                    Action::Launch("blueman-services".into()),
-                ),
-                (
-                    85,
-                    "_Plugins",
-                    "application-x-addon-symbolic",
-                    Action::Plugins,
-                ),
-                (90, "_About", "help-about-symbolic", Action::About),
-            ] {
-                let mut row = Row::new(priority << 8, label, icon, action);
-                if priority == 60 || priority == 70 {
-                    row.sensitive = powered;
-                }
-                menu.push(row);
-            }
+            STANDARD_ROWS.with(|rows| menu.extend(rows[usize::from(powered)].iter().cloned()));
         }
         if self.enabled("ExitItem") {
-            menu.push(Row::new(
-                100 << 8,
-                "_Exit",
-                "application-exit-symbolic",
-                Action::Quit,
-            ));
+            menu.push(EXIT.with(Rc::clone));
         }
         menu.sort_by_key(|row| row.id);
-        View {
-            icon,
-            title,
-            text,
-            visible,
-            powered,
-            menu,
-        }
+        menu.into()
     }
 
     fn default_adapter(&self) -> Option<(String, Properties)> {
@@ -558,17 +543,11 @@ impl App {
             Action::Disconnect(path) => self.disconnect_service(&path, ALL_PROFILES, 0).await?,
             Action::Connect(path, uuid) => self.connect_service(&path, &uuid).await?,
             Action::Launch(program) => self.launch(&program, &[]),
+            Action::SendAirDrop(peer) => self.choose_airdrop_files(peer.as_deref())?,
             Action::SendFiles(path) => {
                 let props = self
                     .properties(&path, DEVICE)
                     .ok_or("device is unavailable")?;
-                if self.enabled("StandardItems")
-                    && self.enabled("AirDrop")
-                    && supports_airdrop(&props)
-                {
-                    self.choose_airdrop_files(&path, &props)?;
-                    return Ok(());
-                }
                 if !self.enabled("StandardItems") || !supports_object_push(&props) {
                     return Err("device does not support Object Push".into());
                 }

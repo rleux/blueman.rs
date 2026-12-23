@@ -379,7 +379,7 @@ impl Sni {
                 if let Some(previous) = previous_menu {
                     let mut updated = Vec::new();
                     let mut removed = Vec::new();
-                    for item in &state.menu {
+                    for item in state.menu.iter() {
                         let Some(old) = previous.iter().find(|old| {
                             old.id == item.id && old.text == item.text && old.icon == item.icon
                         }) else {

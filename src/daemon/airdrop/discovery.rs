@@ -5,10 +5,16 @@ use owly_airdrop::{
 };
 use owly_awdl::MacAddr;
 use owlyd::api::{self, LinkInfo, RadioProxy};
-use std::{collections::BTreeSet, io, net::SocketAddrV6, time::Duration};
+use std::{
+    collections::BTreeSet,
+    io,
+    net::{Ipv6Addr, SocketAddrV6},
+    time::Duration,
+};
 const AIRDROP_PORT: u16 = 8770;
 pub(in crate::daemon) struct Interface {
     pub index: u32,
+    address: Ipv6Addr,
 }
 
 impl Interface {
@@ -16,12 +22,12 @@ impl Interface {
     pub fn lookup(name: &str) -> io::Result<Self> {
         let index = nix::net::if_::if_nametoindex(name)
             .map_err(|e| io::Error::other(format!("{name}: {e}")))?;
-        let _addr = nix::ifaddrs::getifaddrs()?
+        let address = nix::ifaddrs::getifaddrs()?
             .filter(|a| a.interface_name == name)
             .filter_map(|a| a.address?.as_sockaddr_in6().map(|s| s.ip()))
             .find(|ip| ip.segments()[0] & 0xffc0 == 0xfe80)
             .ok_or_else(|| io::Error::other(format!("{name} has no IPv6 link-local address")))?;
-        Ok(Interface { index })
+        Ok(Interface { index, address })
     }
 }
 
@@ -113,6 +119,9 @@ async fn find_peer(
                 eprintln!("trying AWDL peer {mac}");
             }
             let addr = SocketAddrV6::new(mac.link_local(), AIRDROP_PORT, 0, iface.index);
+            if *addr.ip() == iface.address {
+                continue;
+            }
             // A peer that refuses fails at once; one that's silent mustn't
             // hold up the others for long.
             let wait = deadline
@@ -125,6 +134,7 @@ async fn find_peer(
             answered.insert(mac);
             if same_name(to, &receiver.computer_name) {
                 return Ok(Listed {
+                    name: receiver.computer_name,
                     addr,
                     flags: RECEIVER_FLAGS | SUPPORTS_DVZIP,
                 });
@@ -165,6 +175,7 @@ fn no_peer(to: &str, others: &BTreeSet<String>) -> String {
 
 #[derive(Debug)]
 pub(in crate::daemon) struct Listed {
+    pub name: String,
     pub addr: SocketAddrV6,
     pub flags: u32,
 }
@@ -187,9 +198,13 @@ async fn browse_receiver(
             continue;
         };
         let addr = SocketAddrV6::new(found.addr, found.port, 0, iface.index);
+        if *addr.ip() == iface.address {
+            continue;
+        }
         match sender.discover(addr).await {
             Ok(Some(receiver)) if same_name(to, &receiver.computer_name) => {
                 return Ok(Listed {
+                    name: receiver.computer_name,
                     addr,
                     flags: found.flags,
                 })
@@ -199,6 +214,45 @@ async fn browse_receiver(
             Err(e) => eprintln!("{}: /Discover failed: {e}", found.instance),
         }
     }
+}
+
+/// List services advertising AirDrop, and verify support with /Discover.
+pub(in crate::daemon) async fn list_receivers(
+    iface: &Interface,
+    sender: &Sender,
+) -> io::Result<Vec<Listed>> {
+    let mut browse = Mdns::new(iface.index).browse().await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let mut tried = BTreeSet::new();
+    let mut receivers = Vec::new();
+    while receivers.len() < 12 {
+        let Ok(Some(event)) = tokio::time::timeout_at(deadline, browse.events.recv()).await else {
+            break;
+        };
+        let BrowseEvent::Found(found) = event else {
+            continue;
+        };
+        let addr = SocketAddrV6::new(found.addr, found.port, 0, iface.index);
+        if *addr.ip() == iface.address || !tried.insert(addr) {
+            continue;
+        }
+        let limit = deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
+        if let Ok(Ok(Some(peer))) = tokio::time::timeout_at(limit, sender.discover(addr)).await {
+            receivers.push(Listed {
+                name: peer.computer_name,
+                addr,
+                flags: found.flags,
+            });
+        }
+    }
+    if receivers.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "No AirDrop receivers answered discovery",
+        ));
+    }
+    receivers.sort_by(|a, b| (&a.name, a.addr).cmp(&(&b.name, b.addr)));
+    Ok(receivers)
 }
 
 #[cfg(test)]

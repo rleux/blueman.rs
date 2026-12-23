@@ -1,5 +1,8 @@
 use gtk::{gio, glib, prelude::*};
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+};
 
 pub type Properties = HashMap<String, glib::Variant>;
 pub type Interfaces = HashMap<String, Properties>;
@@ -49,7 +52,24 @@ pub fn supports_object_push(props: &Properties) -> bool {
 }
 
 pub fn supports_airdrop(props: &Properties) -> bool {
-    is_iphone(props)
+    let data: HashMap<u16, glib::Variant> = get(props, "ManufacturerData");
+    let Some(bytes) = data
+        .get(&owly_airdrop::proto::ble::APPLE_COMPANY_ID)
+        .and_then(|value| value.get::<Vec<u8>>())
+    else {
+        return false;
+    };
+    let mut remaining = bytes.as_slice();
+    while let [kind, size, rest @ ..] = remaining {
+        let Some((payload, next)) = rest.split_at_checked(usize::from(*size)) else {
+            break;
+        };
+        if *kind == 0x05 && payload.len() == 18 && payload[8] == 3 {
+            return true;
+        }
+        remaining = next;
+    }
+    false
 }
 
 pub fn is_iphone(props: &Properties) -> bool {
@@ -118,6 +138,7 @@ pub enum Action {
     Discoverable,
     NetworkSharing(bool),
     AirDrop(bool),
+    SendAirDrop(Option<String>),
     Disconnect(String),
     AutoConnect(String, bool),
     ProximityLock(String, bool),
@@ -207,6 +228,8 @@ impl Row {
     }
 }
 
+pub type Menu = Rc<[Rc<Row>]>;
+
 #[derive(Clone, Default, PartialEq)]
 pub struct View {
     pub icon: String,
@@ -214,12 +237,41 @@ pub struct View {
     pub text: String,
     pub visible: bool,
     pub powered: bool,
-    pub menu: Vec<Row>,
+    pub menu: Menu,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn airdrop_support_comes_from_the_advertisement() {
+        use owly_airdrop::proto::ble::{Advert, APPLE_COMPANY_ID};
+
+        let mut props = Properties::from([("Name".into(), "Nearby Linux".to_variant())]);
+        let advert = Advert::anonymous([1, 2, 3]).manufacturer_data();
+        for (company, bytes, expected) in [
+            (APPLE_COMPANY_ID, advert.clone(), true),
+            (
+                APPLE_COMPANY_ID,
+                [&[0x01, 1, 0][..], &advert].concat(),
+                true,
+            ),
+            (APPLE_COMPANY_ID, advert[..19].to_vec(), false),
+            (0x1234, advert, false),
+        ] {
+            props.insert(
+                "ManufacturerData".into(),
+                HashMap::from([(company, bytes.to_variant())]).to_variant(),
+            );
+            assert_eq!(supports_airdrop(&props), expected);
+        }
+        let named_phone = Properties::from([
+            ("Name".into(), "Test iPhone".to_variant()),
+            ("Paired".into(), true.to_variant()),
+        ]);
+        assert!(!supports_airdrop(&named_phone));
+    }
+
     #[test]
     fn old_autoconnect_addresses_and_service_ids() {
         assert_eq!(

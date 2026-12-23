@@ -497,15 +497,20 @@ impl App {
         Err("Edifier BLE services did not become ready".into())
     }
 
-    pub fn edifier_value(self: &Rc<Self>, path: &str, interface: &str, changed: &Properties) {
+    pub fn edifier_value(
+        self: &Rc<Self>,
+        path: &str,
+        interface: &str,
+        changed: &Properties,
+    ) -> bool {
         if interface != CHARACTERISTIC {
-            return;
+            return false;
         }
         let Some(bytes) = changed
             .get("Value")
             .and_then(|value| value.get::<Vec<u8>>())
         else {
-            return;
+            return false;
         };
         let session = self
             .extensions
@@ -516,9 +521,10 @@ impl App {
             .find(|(_, headset)| headset.link.rx == path)
             .map(|(device, headset)| (device.clone(), headset.clone()));
         let Some((device, headset)) = session else {
-            return;
+            return false;
         };
         let frames = headset.decoder.borrow_mut().push(&bytes);
+        let mut menu_changed = false;
         for (head, payload) in frames {
             if head == 0xCC {
                 if let Some(&command) = payload.first() {
@@ -547,10 +553,12 @@ impl App {
                 continue;
             };
             headset.state.apply(&reply_values(&reply));
+            menu_changed = true;
             if let Some(&command) = payload.first() {
                 headset.link.deliver(command, reply);
             }
         }
+        menu_changed
     }
 
     async fn edifier_operation(

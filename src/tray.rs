@@ -5,7 +5,10 @@ use crate::daemon::{
 use crate::{legacy::Legacy, sni::Sni};
 use futures_channel::mpsc::{unbounded, UnboundedSender};
 use futures_lite::StreamExt;
-use std::sync::{Arc, Mutex};
+use std::{
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
 use zbus::blocking::Connection;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -47,7 +50,7 @@ pub struct State {
     pub title: String,
     pub text: String,
     pub visible: bool,
-    pub menu: Vec<Item>,
+    pub menu: Arc<[Item]>,
     pub revision: u32,
 }
 
@@ -58,7 +61,11 @@ impl State {
             title: view.title.clone(),
             text: view.text.clone(),
             visible: view.visible,
-            menu: view.menu.iter().map(Item::from).collect(),
+            menu: view
+                .menu
+                .iter()
+                .map(|row| Item::from(row.as_ref()))
+                .collect(),
             revision,
         }
     }
@@ -129,35 +136,52 @@ impl Tray {
     }
 
     pub fn update(&self, view: &View, previous: &View) -> Result<()> {
-        if view == previous {
+        let menu_changed = !Rc::ptr_eq(&view.menu, &previous.menu);
+        let tooltip_changed = view.title != previous.title || view.text != previous.text;
+        let icon_changed = view.icon != previous.icon;
+        let visibility_changed = view.visible != previous.visible;
+        if !menu_changed && !tooltip_changed && !icon_changed && !visibility_changed {
             return Ok(());
         }
-        let revision = self.state.lock().unwrap().revision;
-        let next = State::from_view(
-            view,
-            revision.wrapping_add(u32::from(view.menu != previous.menu)),
-        );
-        let previous_menu = {
+        let (next, previous_menu) = {
             let mut state = self.state.lock().unwrap();
-            std::mem::replace(&mut *state, next.clone()).menu
+            let previous_menu = if menu_changed {
+                state.revision = state.revision.wrapping_add(1);
+                Some(std::mem::replace(
+                    &mut state.menu,
+                    view.menu
+                        .iter()
+                        .map(|row| Item::from(row.as_ref()))
+                        .collect(),
+                ))
+            } else {
+                None
+            };
+            state.icon.clone_from(&view.icon);
+            state.title.clone_from(&view.title);
+            state.text.clone_from(&view.text);
+            state.visible = view.visible;
+            (state.clone(), previous_menu)
         };
         if let Some(sni) = &self.sni {
             for (changed, signal) in [
-                (view.icon != previous.icon, "NewIcon"),
-                (
-                    view.title != previous.title || view.text != previous.text,
-                    "NewToolTip",
-                ),
-                (view.visible != previous.visible, "NewStatus"),
-                (view.menu != previous.menu, "LayoutUpdated"),
+                (icon_changed, "NewIcon"),
+                (tooltip_changed, "NewToolTip"),
+                (visibility_changed, "NewStatus"),
+                (menu_changed, "LayoutUpdated"),
             ] {
                 if changed {
-                    sni.update(&next, signal, Some(&previous_menu))?;
+                    sni.update(&next, signal, previous_menu.as_deref())?;
                 }
             }
         }
         if let Some(legacy) = &self.legacy {
-            legacy.update(&self.controller, &next);
+            if tooltip_changed || icon_changed || visibility_changed {
+                legacy.update_status(&next);
+            }
+            if menu_changed {
+                legacy.update_menu(&self.controller, &next.menu);
+            }
         }
         Ok(())
     }

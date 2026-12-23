@@ -29,11 +29,12 @@ impl Legacy {
             None
         });
         let tray = Self { icon, menu };
-        tray.update(controller, state);
+        tray.update_status(state);
+        tray.update_menu(controller, &state.menu);
         Ok(tray)
     }
 
-    pub fn update(&self, controller: &Controller, state: &State) {
+    pub fn update_status(&self, state: &State) {
         self.icon.set_property("icon-name", &state.icon);
         self.icon.set_property("visible", state.visible);
         let tooltip = if state.text.is_empty() {
@@ -42,7 +43,10 @@ impl Legacy {
             format!("{}\n{}", state.title, state.text)
         };
         self.icon.set_property("tooltip-markup", tooltip);
-        *self.menu.borrow_mut() = build_menu(&state.menu, controller);
+    }
+
+    pub fn update_menu(&self, controller: &Controller, items: &[Item]) {
+        *self.menu.borrow_mut() = build_menu(items, controller);
     }
 }
 

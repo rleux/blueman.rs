@@ -66,24 +66,25 @@ dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/de
 
 ## AirDrop mode
 
-AirDrop starts on demand while a paired iPhone is connected. Start it from
-**AirDrop mode** in the main menu, **Send files via AirDrop…** in the iPhone's
-submenu, or by initiating AirDrop on the connected iPhone. For an automatic
-start, BlueZ must identify the device sending the AirDrop BLE advertisement
-as that connected iPhone. The receiver advertises the Bluetooth adapter alias
-when available and accepts incoming files into Downloads.
+Choose **Send files via AirDrop…** in the main menu. After you select files, the
+sender broadcasts a BLE wake-up advertisement, then lists receivers that
+advertise AirDrop over AWDL and answer discovery. Bluetooth pairing and an
+Apple device are optional. Both Linux machines need AirDrop-compatible Wi-Fi
+hardware and the radio service.
 
-The applet starts the radio service in concurrent mode when available, which
-keeps Wi-Fi connected. If concurrent mode is unavailable, it asks before
-using exclusive mode, which disconnects Wi-Fi. The main-menu checkbox can
-also stop a session.
+On the receiving machine, the BlueZ advertisement monitor can start AirDrop
+automatically when it sees the wake-up advertisement from a nearby, unblocked
+device. Automatic startup uses concurrent mode and keeps Wi-Fi connected.
+Turn on **AirDrop mode** manually if the monitor is unavailable or misses the
+advertisement, or if you need to approve exclusive mode. The receiver
+advertises its Bluetooth adapter alias when available.
 
 The applet keeps the worker and radio ready for three minutes after the last
 transfer completes, is canceled, or fails. A new transfer resets the idle timer.
 On expiry it stops the worker, restores Wi-Fi when necessary, and stops the radio
 service. Startup failures also schedule service shutdown after three minutes.
 
-Incoming transfers are accepted automatically into XDG Downloads; completion
+Confirm each incoming offer before files are saved in XDG Downloads. Completion
 notifications list filenames and open the destination when clicked. Every session uses the three-minute idle timeout. Switching off cancels outgoing
 work, stops the receiver, and releases the lease. Exclusive mode also restores
 the original Wi-Fi connection before clearing the checkbox. Plugin disable and normal applet
@@ -91,18 +92,15 @@ shutdown also clean up; a running helper watches for loss of its parent.
 Startup or cleanup failures are reported rather than claiming Wi-Fi recovered.
 AirDrop mode is not resumed automatically after restart.
 
-Connected paired iPhones have **Send files via AirDrop…** in their device submenu. Disconnected
-phones leave the active-device section and can appear in Recent Connections.
-The action is available while AirDrop is idle and starts setup after files are selected. It is disabled while an incoming or outgoing transfer is active. Incoming transfers also
-block submission from an already-open file chooser. Once all incoming transfers
-finish, fail or are canceled, sending becomes available again.
-It opens a file chooser and targets that phone's Bluetooth **Name** as the AirDrop
-receiver name. Before requesting or uploading files, the applet displays the
-matched name and network endpoint for confirmation. Nearby receivers can advertise
-the same name. This confirmation provides an explicit verification step;
-Bluetooth pairing does not authenticate the AirDrop identity. The phone must have
-AirDrop receiving enabled/open; discovery failure produces a failure notification; refusal closes progress silently. Bluetooth and AirDrop identities differ, so if their names do not
-match the send fails. Other devices retain their existing OBEX sending action.
+Connected devices that advertise AirDrop over BLE also get a **Send files via
+AirDrop…** action in their submenu. This shortcut matches the receiver's
+advertised name against its Bluetooth **Name** when available. The main-menu
+action lists nearby receivers regardless of Bluetooth pairing or connection
+state. Use it if the Bluetooth and AirDrop names differ. The applet shows the
+advertised name and AWDL endpoint and requires confirmation before uploading.
+Nearby devices can use the same name, and the Bluetooth bond does not verify
+an AirDrop identity. **Send Files…** remains available for Bluetooth OBEX peers.
+Active incoming or outgoing transfers temporarily disable AirDrop sending.
 
 AirDrop setup reports failures. Individual incoming/outgoing transfers have replaceable desktop
 notifications. Uploads show byte counts and a

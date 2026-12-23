@@ -949,7 +949,7 @@ def worker():
     process = None
     try:
         if AIRDROP:
-            objects[RECENT]["org.bluez.Device1"].update(Name=v("s","Pilot iPhone"),Alias=v("s","Pilot iPhone"),Icon=v("s","phone"),Paired=v("b",True),Connected=v("b",True))
+            objects[RECENT]["org.bluez.Device1"].update(Name=v("s","Nearby Linux"),Alias=v("s","Nearby Linux"),Icon=v("s","computer"),Paired=v("b",False),Connected=v("b",False))
         snapshot = subprocess.run([sys.argv[1], "--inspect"], capture_output=True, text=True, timeout=10)
         assert snapshot.returncode == 0, snapshot.stderr
         assert f"Adapters: {2 if SEND_FILES_MENU else 1}" in snapshot.stdout
@@ -1001,10 +1001,11 @@ def worker():
                 x.XSetInputFocus(display,window(title),2,0); x.XFlush(display); time.sleep(.1)
             def row():
                 return next((r for r in call(NAME,PATH,NAME,'GetMenu')[0] if r.get('text')=='AirDrop mode'),None)
-            def phone_row():
-                return next((r for r in call(NAME,PATH,NAME,'GetMenu')[0] if r.get('text')=='Pilot iPhone'),None)
             def send_row():
-                return next(c for c in phone_row()['submenu'] if c.get('text')=='Send _files via AirDrop…')
+                return next(r for r in call(NAME,PATH,NAME,'GetMenu')[0] if r.get('text')=='Send _files via AirDrop…')
+            def linux_send():
+                linux = next((r for r in call(NAME,PATH,NAME,'GetMenu')[0] if r.get('text')=='Nearby Linux'), {})
+                return any(c.get('text')=='Send _files via AirDrop…' for c in linux.get('submenu', []))
             def toggle():
                 r=row(); assert r and r['sensitive'],r
                 call(NAME,PATH,NAME,'ActivateMenuItem','(ai)',([r['id']],))
@@ -1013,28 +1014,35 @@ def worker():
             call('org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','RequestName','(su)',('org.blueman.AirDropRadio',0))
             wait(lambda: row() and row()['sensitive'], 'radio service availability missing')
             assert send_row()['sensitive'], 'idle AirDrop send action disabled'
+            call(NAME, PATH, NAME, 'ActivateMenuItem', '(ai)', ([send_row()['id']],))
+            focus('Send files via AirDrop')
+            keys(0xff1b)
+            wait(lambda: not window('Send files via AirDrop'), 'file chooser did not cancel')
+            assert not any(m == 'ProbeMode' for m, _ in calls), 'opening file chooser activated radio'
             if '--airdrop-idle' in sys.argv:
                 call('org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','RequestName','(su)',('org.freedesktop.systemd1',0))
+            assert not linux_send(), 'AirDrop guessed support from device identity'
+            data = v('a{qv}', {0x004c: v('ay', [0x05, 0x12, 0x40, *([0]*7), 3, *([0]*9)])})
+            prop_set(None, None, RECENT, 'org.bluez.Device1', 'Connected', v('b', True))
+            prop_set(None, None, RECENT, 'org.bluez.Device1', 'ManufacturerData', data)
+            wait(linux_send, 'AirDrop submenu did not follow the Linux peer advertisement')
+            prop_set(None, None, RECENT, 'org.bluez.Device1', 'Connected', v('b', False))
             if AUTO_RECEIVE:
                 wait(lambda: air_monitor, 'receive monitor missing')
                 def detect(peer):
                     call(air_monitor['owner'], air_monitor['path'], ADV_MONITOR, 'DeviceFound', '(o)', (peer,))
-
-                prop_set(None, None, RECENT, 'org.bluez.Device1', 'Connected', v('b', False))
-                wait(lambda: not row()['sensitive'], 'AirDrop mode available without a connected phone')
-                detect(RECENT)
-                time.sleep(.2)
-                assert row()['toggle_state'] == 0 and not any(m == 'ProbeMode' for m, _ in calls)
-                prop_set(None, None, RECENT, 'org.bluez.Device1', 'Connected', v('b', True))
-                wait(lambda: row()['sensitive'], 'AirDrop mode unavailable after phone connect')
                 detect(ADAPTER + '/dev_00_00_00_00_00_01')
-                detect(DEVICE) # Connected mouse, not the iPhone.
-                time.sleep(.2)
-                assert row()['toggle_state'] == 0 and not any(m == 'ProbeMode' for m, _ in calls)
+                detect(DEVICE)
+                prop_set(None, None, RECENT, 'org.bluez.Device1', 'Blocked', v('b', True))
                 detect(RECENT)
+                time.sleep(.2)
+                assert not any(m == 'ProbeMode' for m, _ in calls), 'invalid or blocked sender activated radio'
+                prop_set(None, None, RECENT, 'org.bluez.Device1', 'Blocked', v('b', False))
+                detect(RECENT)
+                wait(lambda: noticed('AirDrop unavailable'), 'unpaired Linux advertisement did not start receiver')
                 if '--airdrop-auto-unavailable' in sys.argv:
-                    focus('Enable AirDrop?'); keys(0xff1b)
-                wait(lambda: noticed('AirDrop unavailable'), 'worker failure guidance missing')
+                    assert not window('Enable AirDrop?'), 'unsolicited advertisement opened exclusive Wi-Fi prompt'
+                    assert 'acquire' not in radio_calls, radio_calls
             else:
                 toggle()
                 wait(lambda: noticed('AirDrop failed'), 'embedded receiver startup failure missing')
@@ -1822,7 +1830,7 @@ def worker():
                     return json.loads(sender_args.read_text()) == expected
                 except json.JSONDecodeError:
                     return False
-            assert not any("Send" in row.get("text", "") for row in menu()), "global send-files action remained"
+            assert not any(row.get("text") == send_label for row in menu()), "global OBEX send-files action remained"
             assert not sends("Test mouse"), "device without OPP advertised file sending"
             assert not sends("Logi M650"), "HID++ device advertised file sending"
             prop_set(None, None, DEVICE, "org.bluez.Device1", "UUIDs", v("as", ["00001106-0000-1000-8000-00805f9b34fb"]))
@@ -1973,7 +1981,14 @@ def worker():
             duplicate = subprocess.run([sys.argv[1]], capture_output=True, text=True, timeout=5)
             assert duplicate.returncode != 0 and "already running" in duplicate.stderr
             assert process.poll() is None
-            initial = tray_layout()
+            initial = tray_call("com.canonical.dbusmenu", "GetLayout", "(iias)", (0, -1, []), menu=True)
+            battery = "org.bluez.Battery1"
+            prop_set(None, None, DEVICE, battery, "Percentage", v("y", 74))
+            wait(lambda: "Test mouse 🔋74%" in call(NAME, PATH, NAME, "GetToolTipText")[0],
+                 "battery update did not reach tooltip")
+            assert tray_call("com.canonical.dbusmenu", "GetLayout", "(iias)", (0, -1, []), menu=True) == initial, \
+                "battery update changed the menu or its revision"
+            initial = initial[1]
             mouse = next(row for row in initial[2] if row[1].get("label") == "Test mouse")
             disconnect = next(row for row in mouse[2] if row[1].get("label") == "Disconnect")
             tray_call("com.canonical.dbusmenu", "Event", "(isvu)",

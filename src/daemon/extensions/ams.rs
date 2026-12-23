@@ -242,13 +242,14 @@ impl App {
         self.refresh();
     }
 
-    pub(super) fn ams_value(&self, path: &str, interface: &str, changed: &Properties) {
+    pub(super) fn ams_value(&self, path: &str, interface: &str, changed: &Properties) -> bool {
         if interface != CHARACTERISTIC {
-            return;
+            return false;
         }
         let Some(value) = changed.get("Value").and_then(|v| v.get::<Vec<u8>>()) else {
-            return;
+            return false;
         };
+        let mut menu_changed = false;
         for media in self
             .extensions
             .ams
@@ -258,13 +259,16 @@ impl App {
             .filter(|m| m.alive.get())
         {
             if media.remote.as_ref().is_some_and(|link| link.rx == path) {
-                *media.commands.borrow_mut() = value
+                let commands: Vec<_> = value
                     .iter()
                     .copied()
                     .filter(|id| *id < 14)
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect();
+                let mut previous = media.commands.borrow_mut();
+                menu_changed |= (9..14).any(|id| previous.contains(&id) != commands.contains(&id));
+                *previous = commands;
             } else if media.update.as_ref().is_some_and(|link| link.rx == path) {
                 if let Some((key, text)) = metadata(&value) {
                     if key == (0, 1) {
@@ -277,13 +281,17 @@ impl App {
                     {
                         media.track.set(media.track.get().wrapping_add(1));
                     }
-                    media.metadata.borrow_mut().insert(key, text);
+                    let mut metadata = media.metadata.borrow_mut();
+                    menu_changed |=
+                        matches!(key, (0, 0) | (2, 2)) && metadata.get(&key) != Some(&text);
+                    metadata.insert(key, text);
                 }
             }
             if let Some(player) = media.mpris.borrow().as_ref() {
                 player.changed(media);
             }
         }
+        menu_changed
     }
 
     pub(crate) async fn ams_command(

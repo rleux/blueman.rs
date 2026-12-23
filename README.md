@@ -27,9 +27,9 @@ companion tools remain available.
   [Details](docs/device-extensions.md#airpods-wip-hardware-untested).
 - **Internet sharing:** host-wide Bluetooth PAN/NAP sharing through NetworkManager.
   [Details](docs/networking.md#bluetooth-internet-sharing-pannap).
-- **AirDrop:** receive automatically into Downloads and send from a paired
-  iPhone's submenu. Uses embedded Owly libraries; on the tested Intel adapter, AirDrop mode
-  lets you choose concurrent AirDrop or exclusive mode with Wi-Fi restoration.
+- **AirDrop:** send to nearby devices advertising AirDrop and accept incoming
+  files into Downloads. Works with compatible non-Apple peers using embedded
+  Owly libraries. AirDrop mode can keep Wi-Fi connected on supported adapters.
   [Details](docs/networking.md#airdrop-mode).
 - **Device profiles:** update KDL descriptions without rebuilding the applet.
   [Profile reference](profiles/README.md).
