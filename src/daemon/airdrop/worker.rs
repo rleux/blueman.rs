@@ -1,4 +1,5 @@
 //! Receive on a worker thread while GTK consumes typed transfer events.
+use super::discovery::{list_receivers, Interface, Listed};
 use super::radio::{self, Mode};
 use owly_airdrop::driver::{
     mdns::Mdns,
@@ -25,6 +26,7 @@ pub enum Event {
         interface: String,
     },
     Offer(owly_airdrop::driver::receiver::Request),
+    Peers(Result<Vec<Listed>, String>),
     Progress {
         id: u64,
         bytes: u64,
@@ -41,9 +43,14 @@ pub enum Event {
     Finished(std::result::Result<(), String>),
 }
 
+enum Command {
+    Cancel(u64),
+    Discover,
+}
+
 pub struct Worker {
     stopped: Arc<AtomicBool>,
-    commands: tokio::sync::mpsc::UnboundedSender<u64>,
+    commands: tokio::sync::mpsc::UnboundedSender<Command>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Worker {
@@ -98,8 +105,14 @@ impl Worker {
         ))
     }
     pub fn cancel(&self, id: u64) {
-        let _ = self.commands.send(id);
+        let _ = self.commands.send(Command::Cancel(id));
     }
+    pub fn discover(&self) -> io::Result<()> {
+        self.commands
+            .send(Command::Discover)
+            .map_err(|_| io::Error::other("AirDrop worker is unavailable"))
+    }
+
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
     }
@@ -121,7 +134,7 @@ async fn receive(
     name: String,
     directory: PathBuf,
     events: &futures_channel::mpsc::UnboundedSender<Event>,
-    commands: &mut tokio::sync::mpsc::UnboundedReceiver<u64>,
+    commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
     stopped: &AtomicBool,
     (radio, lease): (&zbus::Proxy<'_>, u64),
 ) -> io::Result<()> {
@@ -137,7 +150,7 @@ async fn receive(
         .unwrap_or_else(|| gtk::glib::home_dir().join(".local/state"))
         .join("owly");
     let identity = Identity::load_or_generate(&state)?;
-    let mut config = Config::new(name);
+    let mut config = Config::new(name.clone());
     config.model_name = "Linux".into();
     let (receiver, mut input) = Receiver::bind(
         SocketAddrV6::new(address, 8771, 0, index),
@@ -184,11 +197,34 @@ async fn receive(
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let health = watch_link(radio, lease);
         tokio::pin!(health);
+        let mut discovery = tokio::task::JoinSet::new();
         loop {
             let event = tokio::select! {
                 _ = tick.tick() => { if stopped.load(Ordering::Relaxed) { return Ok(()); } continue; }
                 result = &mut health => return result,
-                Some(id) = commands.recv() => { let _ = cancellations.send(id); continue; }
+                Some(command) = commands.recv() => {
+                    match command {
+                        Command::Cancel(id) => { let _ = cancellations.send(id); }
+                        Command::Discover if discovery.is_empty() => {
+                            let name = name.clone();
+                            discovery.spawn(async move {
+                                let mut tag = [0; 6];
+                                getrandom::fill(&mut tag).map_err(|e| io::Error::other(e.to_string()))?;
+                                let sender = owly_airdrop::driver::sender::Sender::new(
+                                    owly_airdrop::proto::sender::Config::new(name, mdns::service_id(tag)),
+                                )?;
+                                list_receivers(&Interface { index, address }, &sender).await
+                            });
+                        }
+                        Command::Discover => {}
+                    }
+                    continue;
+                }
+                Some(result) = discovery.join_next(), if !discovery.is_empty() => {
+                    emit(Event::Peers(result.map_err(io::Error::other).and_then(|r| r)
+                        .map_err(|e| e.to_string())))?;
+                    continue;
+                }
                 event = input.recv() => event,
             };
             match event {

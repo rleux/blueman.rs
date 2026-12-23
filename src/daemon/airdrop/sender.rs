@@ -1,22 +1,43 @@
 //! Outgoing AirDrop discovery and transfers on an owned worker thread.
-use super::discovery::{find_receiver, list_receivers, Interface, Lease, Listed};
+use super::discovery::{find_receiver, same_name, Interface, Lease, Listed};
 use owly_airdrop::{
     driver::sender::{Event as TransferEvent, Payload, Sender},
     proto::sender::{Config, Outcome},
 };
 use std::{io, path::PathBuf, time::Duration};
 
+#[derive(Clone)]
+pub enum Target {
+    BluetoothName(String),
+    Discovered(Listed),
+}
+
+impl Target {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::BluetoothName(name) => name,
+            Self::Discovered(peer) => &peer.name,
+        }
+    }
+}
+
 pub enum Event {
-    Recipients(Vec<(String, std::net::SocketAddrV6)>),
+    RecipientFound {
+        name: String,
+        address: std::net::SocketAddrV6,
+    },
     Asking,
-    Progress { bytes: u64, total: u64 },
+    Progress {
+        bytes: u64,
+        total: u64,
+    },
     Finished(Result<Outcome, String>),
     Canceled,
 }
 
 pub struct Worker {
     cancel: tokio::sync::watch::Sender<bool>,
-    confirmation: Option<tokio::sync::oneshot::Sender<Option<usize>>>,
+    confirmation: Option<tokio::sync::oneshot::Sender<bool>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -24,7 +45,7 @@ impl Worker {
     pub fn start(
         interface: String,
         local_name: String,
-        peer: Option<String>,
+        peer: Target,
         files: Vec<PathBuf>,
     ) -> io::Result<(Self, futures_channel::mpsc::UnboundedReceiver<Event>)> {
         let (cancel, mut canceled) = tokio::sync::watch::channel(false);
@@ -60,9 +81,9 @@ impl Worker {
         ))
     }
 
-    pub fn confirm(&mut self, selected: Option<usize>) {
+    pub fn confirm(&mut self, accepted: bool) {
         if let Some(reply) = self.confirmation.take() {
-            let _ = reply.send(selected);
+            let _ = reply.send(accepted);
         }
     }
 
@@ -87,10 +108,10 @@ impl Drop for Worker {
 async fn send(
     interface: &str,
     local_name: String,
-    peer: Option<String>,
+    peer: Target,
     files: Vec<PathBuf>,
     events: &futures_channel::mpsc::UnboundedSender<Event>,
-    confirmation: tokio::sync::oneshot::Receiver<Option<usize>>,
+    confirmation: tokio::sync::oneshot::Receiver<bool>,
 ) -> io::Result<Outcome> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let iface = Interface::lookup(interface)?;
@@ -106,15 +127,31 @@ async fn send(
         local_name,
         owly_airdrop::proto::mdns::service_id(tag),
     ))?;
-    let receivers = if let Some(peer) = peer {
-        let lease = Lease::find(interface).await.map_err(io::Error::other)?;
-        vec![find_receiver(&iface, &sender, &lease, &peer, Duration::from_secs(30)).await?]
-    } else {
-        list_receivers(&iface, &sender).await?
+    let target = match peer {
+        Target::BluetoothName(name) => {
+            let lease = Lease::find(interface).await.map_err(io::Error::other)?;
+            find_receiver(&iface, &sender, &lease, &name, Duration::from_secs(30)).await?
+        }
+        Target::Discovered(peer) => {
+            let answer = tokio::time::timeout(Duration::from_secs(5), sender.discover(peer.addr))
+                .await
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "The selected receiver stopped responding",
+                    )
+                })??;
+            if !answer.is_some_and(|answer| same_name(&peer.name, &answer.computer_name)) {
+                return Err(io::Error::other(
+                    "The selected receiver changed. Find nearby AirDrop devices again.",
+                ));
+            }
+            peer
+        }
     };
-    let Some(target) = choose_recipient(&receivers, events, confirmation).await else {
+    if !confirm_recipient(&target, events, confirmation).await {
         return Ok(Outcome::Declined);
-    };
+    }
     let (progress, mut updates) = tokio::sync::mpsc::unbounded_channel();
     let transfer = sender.send(target.addr, &payload, target.flags, Some(progress));
     tokio::pin!(transfer);
@@ -133,20 +170,21 @@ async fn send(
     Ok(outcome)
 }
 
-async fn choose_recipient<'a>(
-    receivers: &'a [Listed],
+async fn confirm_recipient(
+    peer: &Listed,
     events: &futures_channel::mpsc::UnboundedSender<Event>,
-    confirmation: tokio::sync::oneshot::Receiver<Option<usize>>,
-) -> Option<&'a Listed> {
-    events
-        .unbounded_send(Event::Recipients(
-            receivers
-                .iter()
-                .map(|peer| (peer.name.clone(), peer.addr))
-                .collect(),
-        ))
-        .ok()?;
-    receivers.get(confirmation.await.ok()??)
+    confirmation: tokio::sync::oneshot::Receiver<bool>,
+) -> bool {
+    if events
+        .unbounded_send(Event::RecipientFound {
+            name: peer.name.clone(),
+            address: peer.addr,
+        })
+        .is_err()
+    {
+        return false;
+    }
+    confirmation.await.unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -156,41 +194,27 @@ mod tests {
     #[test]
     fn recipient_gate_requires_explicit_acceptance() {
         use futures_util::StreamExt;
-        let receivers = [
-            Listed {
-                name: "Linux A".into(),
-                addr: "[fe80::1%1]:8771".parse().unwrap(),
-                flags: 0,
-            },
-            Listed {
-                name: "Linux B".into(),
-                addr: "[fe80::2%1]:8771".parse().unwrap(),
-                flags: 0,
-            },
-        ];
-        for answer in [Some(Some(1)), Some(Some(2)), Some(None), None] {
+        let peer = Listed {
+            name: "Linux".into(),
+            addr: "[fe80::1%1]:8771".parse().unwrap(),
+            flags: 0,
+        };
+        for answer in [Some(true), Some(false), None] {
             futures_lite::future::block_on(async {
                 let (events, mut output) = futures_channel::mpsc::unbounded();
                 let (reply, confirmation) = tokio::sync::oneshot::channel();
-                let mut gate = Box::pin(choose_recipient(&receivers, &events, confirmation));
+                let mut gate = Box::pin(confirm_recipient(&peer, &events, confirmation));
                 assert!(futures_lite::future::poll_once(gate.as_mut())
                     .await
                     .is_none());
                 assert!(
-                    matches!(output.next().await, Some(Event::Recipients(peers)) if peers.len() == 2)
+                    matches!(output.next().await, Some(Event::RecipientFound { address, .. }) if address == peer.addr)
                 );
                 match answer {
-                    Some(selected) => reply.send(selected).unwrap(),
+                    Some(accepted) => reply.send(accepted).unwrap(),
                     None => drop(reply),
                 }
-                assert_eq!(
-                    gate.await.map(|p| p.name.as_str()),
-                    if answer == Some(Some(1)) {
-                        Some("Linux B")
-                    } else {
-                        None
-                    }
-                );
+                assert_eq!(gate.await, answer == Some(true));
             });
         }
     }
@@ -201,7 +225,7 @@ mod tests {
         let (mut worker, mut events) = Worker::start(
             "missing-awdl".into(),
             "Bluetooth host".into(),
-            Some("Test phone".into()),
+            Target::BluetoothName("Test phone".into()),
             vec![PathBuf::from("test-file")],
         )
         .unwrap();

@@ -1001,11 +1001,11 @@ def worker():
                 x.XSetInputFocus(display,window(title),2,0); x.XFlush(display); time.sleep(.1)
             def row():
                 return next((r for r in call(NAME,PATH,NAME,'GetMenu')[0] if r.get('text')=='AirDrop mode'),None)
-            def send_row():
-                return next(r for r in call(NAME,PATH,NAME,'GetMenu')[0] if r.get('text')=='Send _files via AirDrop…')
+            def linux_row():
+                return next((r for r in call(NAME,PATH,NAME,'GetMenu')[0] if r.get('text')=='Nearby Linux'), {})
             def linux_send():
-                linux = next((r for r in call(NAME,PATH,NAME,'GetMenu')[0] if r.get('text')=='Nearby Linux'), {})
-                return any(c.get('text')=='Send _files via AirDrop…' for c in linux.get('submenu', []))
+                return next((i for i, c in enumerate(linux_row().get('submenu', []))
+                             if c.get('text')=='Send _files via AirDrop…'), None)
             def toggle():
                 r=row(); assert r and r['sensitive'],r
                 call(NAME,PATH,NAME,'ActivateMenuItem','(ai)',([r['id']],))
@@ -1013,19 +1013,25 @@ def worker():
                 return any(n[3] == title for n in notifications.values())
             call('org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','RequestName','(su)',('org.blueman.AirDropRadio',0))
             wait(lambda: row() and row()['sensitive'], 'radio service availability missing')
-            assert send_row()['sensitive'], 'idle AirDrop send action disabled'
-            call(NAME, PATH, NAME, 'ActivateMenuItem', '(ai)', ([send_row()['id']],))
+            menu = call(NAME,PATH,NAME,'GetMenu')[0]
+            assert not any(r.get('text')=='Send _files via AirDrop…' for r in menu)
+            find = next(r for r in menu if r.get('text')=='_Find AirDrop devices…')
+            assert find['sensitive'], 'AirDrop discovery action disabled'
+            if '--airdrop-idle' in sys.argv:
+                call('org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','RequestName','(su)',('org.freedesktop.systemd1',0))
+            assert linux_send() is None, 'AirDrop guessed support from device identity'
+            data = v('a{qv}', {0x004c: v('ay', [0x05, 0x12, 0x40, *([0]*7), 3, *([0]*9)])})
+            prop_set(None, None, RECENT, 'org.bluez.Device1', 'Connected', v('b', True))
+            prop_set(None, None, RECENT, 'org.bluez.Device1', 'ManufacturerData', data)
+            wait(lambda: linux_send() is not None, 'AirDrop submenu did not follow the Linux peer advertisement')
+            call(NAME, PATH, NAME, 'ActivateMenuItem', '(ai)', ([linux_row()['id'], linux_send()],))
             focus('Send files via AirDrop')
             keys(0xff1b)
             wait(lambda: not window('Send files via AirDrop'), 'file chooser did not cancel')
             assert not any(m == 'ProbeMode' for m, _ in calls), 'opening file chooser activated radio'
-            if '--airdrop-idle' in sys.argv:
-                call('org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','RequestName','(su)',('org.freedesktop.systemd1',0))
-            assert not linux_send(), 'AirDrop guessed support from device identity'
-            data = v('a{qv}', {0x004c: v('ay', [0x05, 0x12, 0x40, *([0]*7), 3, *([0]*9)])})
-            prop_set(None, None, RECENT, 'org.bluez.Device1', 'Connected', v('b', True))
+            prop_set(None, None, RECENT, 'org.bluez.Device1', 'ManufacturerData', v('a{qv}', {}))
+            wait(lambda: linux_send() is None, 'AirDrop action survived loss of the peer advertisement')
             prop_set(None, None, RECENT, 'org.bluez.Device1', 'ManufacturerData', data)
-            wait(linux_send, 'AirDrop submenu did not follow the Linux peer advertisement')
             prop_set(None, None, RECENT, 'org.bluez.Device1', 'Connected', v('b', False))
             if AUTO_RECEIVE:
                 wait(lambda: air_monitor, 'receive monitor missing')
@@ -1046,6 +1052,8 @@ def worker():
             else:
                 toggle()
                 wait(lambda: noticed('AirDrop failed'), 'embedded receiver startup failure missing')
+                call(NAME, PATH, NAME, 'ActivateMenuItem', '(ai)', ([find['id']],))
+                wait(lambda: noticed('AirDrop discovery failed'), 'discovery startup failure missing')
             wait(lambda: row()['toggle_state']==0, 'failed worker left mode active')
             if '--airdrop-auto-unavailable' not in sys.argv:
                 assert 'release' in radio_calls, radio_calls

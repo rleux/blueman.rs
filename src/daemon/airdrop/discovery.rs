@@ -14,7 +14,7 @@ use std::{
 const AIRDROP_PORT: u16 = 8770;
 pub(in crate::daemon) struct Interface {
     pub index: u32,
-    address: Ipv6Addr,
+    pub address: Ipv6Addr,
 }
 
 impl Interface {
@@ -151,7 +151,7 @@ async fn find_peer(
 
 /// Whether `to` is this name, with a straight and a curly apostrophe alike:
 /// an iPhone's name can have either, and whoever types it may use the other.
-fn same_name(to: &str, name: &str) -> bool {
+pub(super) fn same_name(to: &str, name: &str) -> bool {
     let plain = |c| if matches!(c, '‘' | '’') { '\'' } else { c };
     to.chars().map(plain).eq(name.chars().map(plain))
 }
@@ -173,7 +173,7 @@ fn no_peer(to: &str, others: &BTreeSet<String>) -> String {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(in crate::daemon) struct Listed {
     pub name: String,
     pub addr: SocketAddrV6,

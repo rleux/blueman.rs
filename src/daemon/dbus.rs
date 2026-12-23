@@ -303,7 +303,8 @@ impl App {
         }
         if self.enabled("AirDrop") {
             menu.push(Rc::new(self.airdrop_row()));
-            menu.push(Rc::new(self.airdrop_send_row(None)));
+            menu.push(Rc::new(self.airdrop_find_row()));
+            menu.extend(self.airdrop_peer_rows().into_iter().map(Rc::new));
         }
         if self.enabled("StandardItems") {
             menu.push(STANDARD_START.with(Rc::clone));
@@ -376,7 +377,7 @@ impl App {
             }
             if send_files {
                 if air_send {
-                    device.children.push(self.airdrop_send_row(Some(path)));
+                    device.children.push(self.airdrop_send_row(path));
                 }
                 if supports_object_push(props) {
                     let mut send = Row::new(
@@ -543,7 +544,9 @@ impl App {
             Action::Disconnect(path) => self.disconnect_service(&path, ALL_PROFILES, 0).await?,
             Action::Connect(path, uuid) => self.connect_service(&path, &uuid).await?,
             Action::Launch(program) => self.launch(&program, &[]),
-            Action::SendAirDrop(peer) => self.choose_airdrop_files(peer.as_deref())?,
+            Action::FindAirDropDevices => self.find_airdrop_devices()?,
+            Action::SendAirDrop(peer) => self.choose_airdrop_files(&peer)?,
+            Action::SendAirDropTo(address) => self.choose_airdrop_peer_files(address)?,
             Action::SendFiles(path) => {
                 let props = self
                     .properties(&path, DEVICE)

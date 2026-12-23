@@ -66,11 +66,12 @@ dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/de
 
 ## AirDrop mode
 
-Choose **Send files via AirDrop…** in the main menu. After you select files, the
-sender broadcasts a BLE wake-up advertisement, then lists receivers that
-advertise AirDrop over AWDL and answer discovery. Bluetooth pairing and an
-Apple device are optional. Both Linux machines need AirDrop-compatible Wi-Fi
-hardware and the radio service.
+Choose **Find AirDrop devices…** to broadcast a BLE wake-up advertisement
+and discover nearby receivers. Devices that advertise AirDrop over AWDL and
+answer discovery appear as named submenus. Choose **Send files via AirDrop…**
+under the recipient you want. Bluetooth pairing and an Apple device are
+optional. Both Linux machines need AirDrop-compatible Wi-Fi hardware and the
+radio service.
 
 On the receiving machine, the BlueZ advertisement monitor can start AirDrop
 automatically when it sees the wake-up advertisement from a nearby, unblocked
@@ -94,9 +95,8 @@ AirDrop mode is not resumed automatically after restart.
 
 Connected devices that advertise AirDrop over BLE also get a **Send files via
 AirDrop…** action in their submenu. This shortcut matches the receiver's
-advertised name against its Bluetooth **Name** when available. The main-menu
-action lists nearby receivers regardless of Bluetooth pairing or connection
-state. Use it if the Bluetooth and AirDrop names differ. The applet shows the
+advertised name against its Bluetooth **Name**. Use **Find AirDrop devices…**
+if the names differ or the device isn't connected over Bluetooth. The applet shows the
 advertised name and AWDL endpoint and requires confirmation before uploading.
 Nearby devices can use the same name, and the Bluetooth bond does not verify
 an AirDrop identity. **Send Files…** remains available for Bluetooth OBEX peers.
@@ -135,8 +135,8 @@ dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/de
 The applet embeds the MIT-licensed Owly AWDL, Linux radio and AirDrop libraries.
 Incoming and outgoing transfers run on applet-owned Tokio worker threads.
 Typed channels carry progress, outcomes and cancellation to GTK. The sender
-discovers the selected phone using mDNS and the radio's AWDL peer list, using
-the Bluetooth alias as its local AirDrop name.
+uses mDNS to find AirDrop receivers and the radio's AWDL peer list for
+Bluetooth-name shortcuts. The Bluetooth alias is its local AirDrop name.
 
 Privileged interface management runs in `airdrop-radio`, activated on the
 system bus as `org.blueman.AirDropRadio`. Its polkit policy authorizes active
