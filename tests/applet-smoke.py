@@ -1037,23 +1037,19 @@ def worker():
             assert not any(m == 'ProbeMode' for m, _ in calls), 'opening file chooser activated radio'
             prop_set(None, None, RECENT, 'org.bluez.Device1', 'Connected', v('b', False))
             wait(lambda: linux_send() is None, 'AirDrop send remained after Bluetooth disconnected')
-            data = v('a{qv}', {0x004c: v('ay', [0x05, 0x12, 0x40, *([0]*7), 3, *([0]*9)])})
             if AUTO_RECEIVE:
                 prop_set(None, None, RECENT, 'org.bluez.Device1', 'Paired', v('b', False))
-                prop_set(None, None, RECENT, 'org.bluez.Device1', 'ManufacturerData', data)
                 wait(lambda: linux_send() is None, 'unpaired sender had a send action')
                 wait(lambda: air_monitor, 'receive monitor missing')
                 def detect(peer):
                     call(air_monitor['owner'], air_monitor['path'], ADV_MONITOR, 'DeviceFound', '(o)', (peer,))
-                detect(ADAPTER + '/dev_00_00_00_00_00_01')
-                detect(DEVICE)
+                detect('/org/bluez/hci9/dev_00_00_00_00_00_01')
                 prop_set(None, None, RECENT, 'org.bluez.Device1', 'Blocked', v('b', True))
                 detect(RECENT)
                 time.sleep(.2)
-                assert not any(m == 'ProbeMode' for m, _ in calls), 'invalid or blocked sender activated radio'
-                prop_set(None, None, RECENT, 'org.bluez.Device1', 'Blocked', v('b', False))
-                detect(RECENT)
-                wait(lambda: noticed('AirDrop unavailable'), 'unpaired Linux advertisement did not start receiver')
+                assert not any(m == 'ProbeMode' for m, _ in calls), 'wrong adapter or blocked sender activated radio'
+                detect(ADAPTER + '/dev_00_00_00_00_00_01')
+                wait(lambda: noticed('AirDrop unavailable'), 'monitor match did not wake receiver before Device1 was cached')
                 if '--airdrop-auto-unavailable' in sys.argv:
                     assert not window('Enable AirDrop?'), 'unsolicited advertisement opened exclusive Wi-Fi prompt'
                     assert 'acquire' not in radio_calls, radio_calls

@@ -210,6 +210,16 @@ fn binding(packet: &[u8; SIZE], scope: u32) -> io::Result<Binding> {
     })
 }
 
+pub(super) fn trusted_classic(device: &Properties, bearer: Option<&Properties>) -> bool {
+    // Older BlueZ has no per-bearer objects. The companion socket independently
+    // verifies Classic transport and authenticated encryption before waking.
+    let link = bearer.unwrap_or(device);
+    get::<bool>(device, "Trusted")
+        && !get::<bool>(device, "Blocked")
+        && get::<bool>(link, "Bonded")
+        && get::<bool>(link, "Connected")
+}
+
 impl App {
     pub(super) fn update_airdrop_companion(self: &Rc<Self>) {
         let owner = self.bluez_owner.borrow().clone();
@@ -259,6 +269,7 @@ impl Listener {
             }
         }) {
             Ok(fd) => {
+                eprintln!("AirDrop: Bluetooth companion listening on {adapter}");
                 let adapter = adapter.clone();
                 let owner = owner.clone();
                 let finished = finished.clone();
@@ -352,6 +363,23 @@ pub(super) fn reply(socket: OwnedFd, endpoint: Endpoint) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_bluez_bonds_can_listen_without_a_bearer_object() {
+        let mut device = Properties::from([
+            ("Trusted".into(), true.to_variant()),
+            ("Bonded".into(), true.to_variant()),
+            ("Connected".into(), true.to_variant()),
+        ]);
+        assert!(trusted_classic(&device, None));
+        let classic = Properties::from([
+            ("Bonded".into(), true.to_variant()),
+            ("Connected".into(), false.to_variant()),
+        ]);
+        assert!(!trusted_classic(&device, Some(&classic)));
+        device.insert("Trusted".into(), false.to_variant());
+        assert!(!trusted_classic(&device, None));
+    }
 
     #[test]
     fn only_a_versioned_link_local_binding_is_accepted() {

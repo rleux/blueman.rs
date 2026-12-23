@@ -85,24 +85,38 @@ impl Drop for Session {
 
 impl App {
     fn airdrop_setup_adapter(&self, start: Start<'_>) -> Option<String> {
-        let peer = match start {
+        let path = match start {
             Start::Menu => return self.airdrop_adapter(),
-            Start::Send(peer) | Start::Receive(peer) | Start::Companion(peer) => peer,
+            Start::Receive(peer) => {
+                // BlueZ already matched the AirDrop advertisement. Device1 properties
+                // can arrive after DeviceFound, so use the monitor's adapter path.
+                if self
+                    .properties(peer, DEVICE)
+                    .is_some_and(|p| get::<bool>(&p, "Blocked"))
+                {
+                    return None;
+                }
+                peer.rsplit_once('/')?.0.to_owned()
+            }
+            Start::Send(peer) | Start::Companion(peer) => {
+                let props = self.properties(peer, DEVICE)?;
+                let eligible = if matches!(start, Start::Send(_)) {
+                    self.airdrop_peer_supported(peer, &props)
+                } else {
+                    self.trusted_airdrop_classic(peer, &props)
+                };
+                if !eligible {
+                    return None;
+                }
+                props
+                    .get("Adapter")?
+                    .get::<glib::variant::ObjectPath>()?
+                    .to_string()
+            }
         };
-        let props = self.properties(peer, DEVICE)?;
-        let eligible = match start {
-            Start::Send(_) => self.airdrop_peer_supported(peer, &props),
-            Start::Receive(_) => !get::<bool>(&props, "Blocked") && supports_airdrop(&props),
-            Start::Companion(_) => self.trusted_airdrop_classic(peer, &props),
-            Start::Menu => unreachable!(),
-        };
-        if !eligible {
-            return None;
-        }
-        let path = props.get("Adapter")?.get::<glib::variant::ObjectPath>()?;
-        self.properties(path.as_str(), ADAPTER)
+        self.properties(&path, ADAPTER)
             .filter(|props| get::<bool>(props, "Powered"))?;
-        Some(path.to_string())
+        Some(path)
     }
 
     pub(in crate::daemon) fn watch_airdrop_service(self: &Rc<Self>) {
@@ -290,6 +304,7 @@ impl App {
         let owner = self.bluez_owner.borrow().clone();
         spawn(async move {
             let start = Start::Companion(&peer);
+            eprintln!("AirDrop: starting from a trusted Bluetooth request");
             let result = app.ensure_airdrop(start).await;
             app.airdrop.companion_waking.set(false);
             if result.is_ok()
@@ -780,13 +795,10 @@ impl App {
     }
 
     pub(super) fn trusted_airdrop_classic(&self, path: &str, device: &Properties) -> bool {
-        get::<bool>(device, "Trusted")
-            && !get::<bool>(device, "Blocked")
-            && self
-                .properties(path, "org.bluez.Bearer.BREDR1")
-                .is_some_and(|classic| {
-                    get::<bool>(&classic, "Bonded") && get::<bool>(&classic, "Connected")
-                })
+        bluetooth::trusted_classic(
+            device,
+            self.properties(path, "org.bluez.Bearer.BREDR1").as_ref(),
+        )
     }
 
     fn airdrop_bluetooth_peer(&self, path: &str) -> Option<bluetooth::Peer> {
