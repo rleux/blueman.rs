@@ -57,16 +57,18 @@ impl Payload {
         })
     }
 
-    fn set_clipboard(self, clipboard: &gtk::Clipboard) -> Result<()> {
+    fn set_clipboards(self, clipboard: &gtk::Clipboard) -> Result<()> {
         let marker = gtk::TargetEntry::new(RECEIVED, gtk::TargetFlags::empty(), 1);
         let target = |name| gtk::TargetEntry::new(name, gtk::TargetFlags::empty(), 0);
-        let set = match self.offer.kind {
+        match self.offer.kind {
             Kind::Text => {
                 let text = String::from_utf8(self.bytes)?;
                 if text.contains('\0') {
                     return Err("Clipboard text contains a NUL byte".into());
                 }
-                clipboard.set_with_data(
+                let text = Rc::new(text);
+                set_selections(
+                    clipboard,
                     &[
                         target("UTF8_STRING"),
                         target("text/plain;charset=utf-8"),
@@ -86,17 +88,39 @@ impl Payload {
                     return Err("Clipboard image has an invalid PNG signature".into());
                 }
                 // Retain the encoded PNG. Receiving a clipboard does not decode image data.
-                clipboard.set_with_data(&[target(PNG), marker], move |_, selection, info| {
-                    let bytes = if info == 1 { &[1][..] } else { &self.bytes };
-                    selection.set(&selection.target(), 8, bytes);
-                })
+                let image = Rc::new(self.bytes);
+                set_selections(
+                    clipboard,
+                    &[target(PNG), marker],
+                    move |_, selection, info| {
+                        let bytes = if info == 1 {
+                            &[1][..]
+                        } else {
+                            image.as_slice()
+                        };
+                        selection.set(&selection.target(), 8, bytes);
+                    },
+                )
             }
-        };
-        if !set {
-            return Err("Could not set the desktop clipboard".into());
         }
-        Ok(())
     }
+}
+
+fn set_selections(
+    clipboard: &gtk::Clipboard,
+    targets: &[gtk::TargetEntry],
+    provide: impl Fn(&gtk::Clipboard, &gtk::SelectionData, u32) + Clone + 'static,
+) -> Result<()> {
+    if !clipboard.set_with_data(targets, provide.clone()) {
+        return Err("Could not set the desktop clipboard".into());
+    }
+    // PRIMARY is optional on the desktop. Both selections advertise the same
+    // received-content marker so a clipboard manager can copy it with the data.
+    if let Some(display) = clipboard.display() {
+        gtk::Clipboard::for_display(&display, &gdk::SELECTION_PRIMARY)
+            .set_with_data(targets, provide);
+    }
+    Ok(())
 }
 
 struct Prompt(gtk::MessageDialog);
@@ -561,7 +585,7 @@ impl App {
         self.bluetooth_bond(owner, adapter, path).await?;
         if generation == self.clipboard.generation.get() {
             classic_bluetooth::check_security(socket)?;
-            Payload { offer, bytes }.set_clipboard(&clipboard)?;
+            Payload { offer, bytes }.set_clipboards(&clipboard)?;
             if remember {
                 self.clipboard
                     .receive_allowed
@@ -581,4 +605,48 @@ fn offer_description(offer: &Offer) -> String {
     };
     let size = glib::format_size(offer.size as u64);
     format!("{kind}, {size}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn received_payload_populates_both_selections() {
+        gtk::init().unwrap();
+        let display = gdk::Display::default().unwrap();
+        let clipboard = gtk::Clipboard::default(&display).unwrap();
+        let primary = gtk::Clipboard::for_display(&display, &gdk::SELECTION_PRIMARY);
+        clipboard.set_text("previous clipboard");
+        primary.set_text("previous selection");
+
+        let text = "Bluetooth clipboard ✓";
+        Payload::new(Kind::Text, text.as_bytes().to_vec())
+            .unwrap()
+            .set_clipboards(&clipboard)
+            .unwrap();
+        let marker = gdk::Atom::intern(RECEIVED);
+        for selection in [&clipboard, &primary] {
+            assert_eq!(selection.wait_for_text().unwrap().as_str(), text);
+            assert_eq!(selection.wait_for_contents(&marker).unwrap().data(), [1]);
+        }
+
+        let image =
+            gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 1, 1).unwrap();
+        image.fill(0x3970bfff);
+        let png = image.save_to_bufferv("png", &[]).unwrap();
+        Payload::new(Kind::Png, png.clone())
+            .unwrap()
+            .set_clipboards(&clipboard)
+            .unwrap();
+        let png_target = gdk::Atom::intern(PNG);
+        for selection in [&clipboard, &primary] {
+            assert_eq!(
+                selection.wait_for_contents(&png_target).unwrap().data(),
+                png
+            );
+            assert_eq!(selection.wait_for_contents(&marker).unwrap().data(), [1]);
+        }
+    }
 }

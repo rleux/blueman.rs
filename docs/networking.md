@@ -73,7 +73,9 @@ The applet asks for sender confirmation above one estimated second, using
 64 KiB/s as the estimated transfer rate. Clipboard sharing uses Bluetooth
 directly and works with Wi-Fi off.
 
-The receiver asks before replacing its clipboard. **Allow for This Session**
+The receiver asks before replacing its clipboard. Received content is available
+in **CLIPBOARD** for regular paste and in **PRIMARY** for middle-click paste
+where the desktop supports it. **Allow for This Session**
 accepts new offers from that trusted device until the applet closes. If the
 desktop supports clipboard change notifications, **Auto share clipboard**
 sends new copies to the selected device while connected. It starts unchecked
