@@ -32,8 +32,16 @@ pub(super) fn classic_secure(adapter: &str, remote: &str) -> io::Result<bool> {
     Ok(connected_mode(adapter, remote, CLASSIC_ACL)?.is_some_and(secure_mode))
 }
 
+pub(super) fn classic_authenticated(adapter: &str, remote: &str) -> io::Result<bool> {
+    Ok(connected_mode(adapter, remote, CLASSIC_ACL)?.is_some_and(authenticated_mode))
+}
+
+fn authenticated_mode(mode: u32) -> bool {
+    mode & (AUTHENTICATED | ENCRYPTED) == (AUTHENTICATED | ENCRYPTED)
+}
+
 fn secure_mode(mode: u32) -> bool {
-    mode & (AUTHENTICATED | ENCRYPTED) == (AUTHENTICATED | ENCRYPTED) && mode & (SECURE | FIPS) != 0
+    authenticated_mode(mode) && mode & (SECURE | FIPS) != 0
 }
 
 fn connected_mode(adapter: &str, remote: &str, kind: u8) -> io::Result<Option<u32>> {

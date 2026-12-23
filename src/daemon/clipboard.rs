@@ -1,6 +1,7 @@
 mod wire;
 
 use super::{classic_bluetooth, *};
+use classic_bluetooth::{trusted_bond, Peer};
 use gtk::gdk;
 use std::{io, os::fd::AsRawFd, os::fd::OwnedFd, time::Duration};
 use wire::{Kind, Offer};
@@ -169,7 +170,7 @@ impl App {
         }
         let still_trusted = |path: &String| {
             self.properties(path, DEVICE)
-                .is_some_and(|props| self.trusted_classic_bond(path, &props))
+                .is_some_and(|props| trusted_bond(&props))
         };
         self.clipboard.auto.borrow_mut().retain(still_trusted);
         self.clipboard
@@ -180,7 +181,7 @@ impl App {
             let keep = self.clipboard.auto.borrow().contains(path)
                 && self
                     .properties(path, DEVICE)
-                    .is_some_and(|p| self.trusted_classic(path, &p));
+                    .is_some_and(|p| trusted_bond(&p));
             if !keep {
                 task.abort();
             }
@@ -223,6 +224,7 @@ impl App {
                                 with_app(|app| {
                                     app.accept_clipboard(
                                         peer.device_path(&adapter),
+                                        adapter.clone(),
                                         &owner,
                                         socket,
                                     );
@@ -244,7 +246,7 @@ impl App {
     }
 
     pub(super) fn clipboard_rows(&self, path: &str, props: &Properties) -> Vec<Row> {
-        if self.clipboard.clipboard.borrow().is_none() || !self.trusted_classic(path, props) {
+        if self.clipboard.clipboard.borrow().is_none() || !trusted_bond(props) {
             return Vec::new();
         }
         let mut share = Row::new(
@@ -274,9 +276,13 @@ impl App {
 
     pub(super) fn set_auto_clipboard(self: &Rc<Self>, path: &str, enabled: bool) -> Result<()> {
         if enabled {
-            self.secure_classic_peer(path)
-                .filter(|_| self.clipboard.watches_changes.get())
-                .ok_or("Automatic clipboard sharing requires a trusted, authenticated Bluetooth Classic connection and clipboard change notifications")?;
+            if !self.clipboard.watches_changes.get()
+                || !self
+                    .properties(path, DEVICE)
+                    .is_some_and(|props| trusted_bond(&props) && get::<bool>(&props, "Connected"))
+            {
+                return Err("Automatic clipboard sharing requires a trusted, connected peer and clipboard change notifications".into());
+            }
             self.clipboard.auto.borrow_mut().insert(path.into());
         } else {
             self.clipboard.auto.borrow_mut().remove(path);
@@ -297,7 +303,7 @@ impl App {
         for path in self.clipboard.auto.borrow().iter() {
             if !self
                 .properties(path, DEVICE)
-                .is_some_and(|p| self.trusted_classic(path, &p))
+                .is_some_and(|p| trusted_bond(&p) && get::<bool>(&p, "Connected"))
             {
                 continue;
             }
@@ -362,6 +368,31 @@ impl App {
             .transpose()
     }
 
+    fn clipboard_peer(&self, path: &str) -> Option<Peer> {
+        let device = self.properties(path, DEVICE)?;
+        if !trusted_bond(&device) {
+            return None;
+        }
+        let remote = address(&get::<String>(&device, "Address"))?;
+        let adapter_path = device.get("Adapter")?.get::<glib::variant::ObjectPath>()?;
+        let adapter = self.properties(adapter_path.as_str(), ADAPTER)?;
+        if !get::<bool>(&adapter, "Powered") {
+            return None;
+        }
+        let local = address(&get::<String>(&adapter, "Address"))?;
+        // Use the existing Classic ACL when BlueZ lacks optional or current
+        // bearer details. The connected socket must still pass BT_SECURITY.
+        let reported =
+            self.trusted_classic(path, &device) && get::<u8>(&device, "SecurityLevel") >= 3;
+        if !reported
+            && !bluetooth_link::classic_authenticated(adapter_path.as_str(), &remote)
+                .unwrap_or(false)
+        {
+            return None;
+        }
+        Some(Peer { local, remote })
+    }
+
     pub(super) async fn share_clipboard(&self, path: &str, automatic: Option<u64>) -> Result<()> {
         if !self.clipboard.sending.borrow_mut().insert(path.into()) {
             return Err("A clipboard transfer to this device is already in progress".into());
@@ -374,7 +405,7 @@ impl App {
         }
         let _sending = Sending(&self.clipboard.sending, path);
         let owner = self.bluez_owner.borrow().clone();
-        let peer = self.secure_classic_peer(path).ok_or(
+        let peer = self.clipboard_peer(path).ok_or(
             "Clipboard sharing requires a trusted, authenticated Bluetooth Classic connection",
         )?;
         let generation = self.clipboard.generation.get();
@@ -383,14 +414,13 @@ impl App {
                 && automatic.is_none_or(|_| self.clipboard.auto.borrow().contains(path))
                 && self.properties(path, DEVICE).is_some_and(|props| {
                     get::<String>(&props, "Address").eq_ignore_ascii_case(&peer.remote)
-                        && self.trusted_classic(path, &props)
+                        && trusted_bond(&props)
                 })
         };
         let current = || {
             generation == self.clipboard.generation.get()
                 && automatic.is_none_or(|requested| requested == generation)
                 && allowed()
-                && self.secure_classic_peer(path).is_some()
         };
 
         // Check the selection generation again after each wait before sending its contents.
@@ -424,6 +454,9 @@ impl App {
                 return Ok(());
             }
         }
+        if self.clipboard_peer(path).is_none() {
+            return Err("The authenticated Bluetooth Classic connection ended".into());
+        }
         let socket = wire::connect(&peer).await.map_err(|error| {
             format!("Cannot reach clipboard sharing on {name}. Is its blueman.rs applet running? {error}")
         })?;
@@ -450,19 +483,30 @@ impl App {
         Ok(())
     }
 
-    fn accept_clipboard(self: &Rc<Self>, path: String, owner: &str, socket: OwnedFd) {
-        if self.clipboard.receiving.get()
-            || *self.bluez_owner.borrow() != owner
-            || self.secure_classic_peer(&path).is_none()
-            || classic_bluetooth::check_security(&socket).is_err()
-        {
+    fn accept_clipboard(
+        self: &Rc<Self>,
+        path: String,
+        adapter: String,
+        owner: &str,
+        socket: OwnedFd,
+    ) {
+        if self.clipboard.receiving.get() || *self.bluez_owner.borrow() != owner {
+            return;
+        }
+        if let Err(error) = classic_bluetooth::check_security(&socket) {
+            crate::logging::write(
+                4,
+                format!("Clipboard connection rejected on {adapter}: {error}"),
+            );
             return;
         }
         self.clipboard.receiving.set(true);
         let app = self.clone();
         let owner = owner.to_string();
         spawn(async move {
-            let result = app.receive_clipboard(&path, &owner, &socket).await;
+            let result = app
+                .receive_clipboard(&path, &adapter, &owner, &socket)
+                .await;
             app.clipboard.receiving.set(false);
             if let Err(error) = result {
                 crate::logging::write(6, format!("Incoming clipboard transfer: {error}"));
@@ -471,25 +515,24 @@ impl App {
         });
     }
 
-    async fn receive_clipboard(&self, path: &str, owner: &str, socket: &OwnedFd) -> Result<()> {
+    async fn receive_clipboard(
+        &self,
+        path: &str,
+        adapter: &str,
+        owner: &str,
+        socket: &OwnedFd,
+    ) -> Result<()> {
         let clipboard = self
             .clipboard
             .clipboard
             .borrow()
             .clone()
             .ok_or("Desktop clipboard is unavailable")?;
-        let current =
-            || *self.bluez_owner.borrow() == owner && self.secure_classic_peer(path).is_some();
         let offer = wire::read_offer(socket).await?;
-        if !current() {
-            return Ok(());
-        }
+        let properties = self.bluetooth_bond(owner, adapter, path).await?;
         let mut remember = false;
         if !self.clipboard.receive_allowed.borrow().contains(path) {
-            let name = self
-                .properties(path, DEVICE)
-                .map(|props| get::<String>(&props, "Alias"))
-                .unwrap_or_default();
+            let name = get::<String>(&properties, "Alias");
             let prompt = Prompt::new(
                 "Receive clipboard",
                 &format!("Replace your clipboard with content from {name}?"),
@@ -507,9 +550,7 @@ impl App {
                 _ => return Ok(()),
             }
         }
-        if !current() {
-            return Ok(());
-        }
+        self.bluetooth_bond(owner, adapter, path).await?;
         classic_bluetooth::check_security(socket)?;
         let generation = self.clipboard.generation.get();
         let bytes = wire::timeout(
@@ -517,7 +558,8 @@ impl App {
             wire::receive_payload(socket, offer.size),
         )
         .await?;
-        if current() && generation == self.clipboard.generation.get() {
+        self.bluetooth_bond(owner, adapter, path).await?;
+        if generation == self.clipboard.generation.get() {
             classic_bluetooth::check_security(socket)?;
             Payload { offer, bytes }.set_clipboard(&clipboard)?;
             if remember {

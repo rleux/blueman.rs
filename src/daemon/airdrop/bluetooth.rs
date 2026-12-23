@@ -16,7 +16,7 @@ use crate::daemon::classic_bluetooth::{
 };
 
 #[cfg(test)]
-use crate::daemon::classic_bluetooth::{trusted_classic, SocketAddress};
+use crate::daemon::classic_bluetooth::{trusted_bond, trusted_classic, SocketAddress};
 
 // Applet-private Classic L2CAP PSM. One packet: version, IPv6 octets, SHA-256 pin.
 const PSM: u16 = 0xd0b7;
@@ -89,12 +89,6 @@ fn binding(packet: &[u8; SIZE], scope: u32) -> io::Result<Binding> {
         address: SocketAddrV6::new(ip, APPLET_PORT, 0, scope),
         pin: packet[20..].try_into().unwrap(),
     })
-}
-
-pub(super) fn trusted_bond(device: &Properties) -> bool {
-    get::<bool>(device, "Trusted")
-        && !get::<bool>(device, "Blocked")
-        && get::<bool>(device, "Bonded")
 }
 
 impl App {

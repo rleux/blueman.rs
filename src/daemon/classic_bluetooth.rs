@@ -1,5 +1,5 @@
-use super::{address, get, App, Properties, ADAPTER, DEVICE};
-use gtk::glib;
+use super::{address, get, App, Properties, Result, ADAPTER, DEVICE};
+use gtk::{gio, glib, prelude::*};
 use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -139,6 +139,10 @@ fn trusted_classic_bond(device: &Properties, bearer: Option<&Properties>) -> boo
         && get::<bool>(bearer.unwrap_or(device), "Bonded")
 }
 
+pub(super) fn trusted_bond(device: &Properties) -> bool {
+    trusted_classic_bond(device, None)
+}
+
 pub(super) fn listen(local: &str, psm: u16) -> io::Result<OwnedFd> {
     let fd = socket(local, psm)?;
     if unsafe { libc::listen(fd.as_raw_fd(), 4) } < 0 {
@@ -183,11 +187,42 @@ pub(super) fn finish_connect(socket: &OwnedFd) -> io::Result<()> {
 }
 
 impl App {
-    pub(super) fn trusted_classic_bond(&self, path: &str, device: &Properties) -> bool {
-        trusted_classic_bond(
-            device,
-            self.properties(path, "org.bluez.Bearer.BREDR1").as_ref(),
-        )
+    // The accepted Classic socket establishes the transport and security.
+    // Query the current bond independently of cached bearer connection state.
+    pub(super) async fn bluetooth_bond(
+        &self,
+        owner: &str,
+        adapter: &str,
+        path: &str,
+    ) -> Result<Properties> {
+        let parameters = (DEVICE,).to_variant();
+        let (properties,) = self
+            .system
+            .call_future(
+                Some(owner),
+                path,
+                "org.freedesktop.DBus.Properties",
+                "GetAll",
+                Some(&parameters),
+                None,
+                gio::DBusCallFlags::NONE,
+                2000,
+            )
+            .await?
+            .get::<(Properties,)>()
+            .ok_or("Invalid BlueZ device properties")?;
+        if *self.bluez_owner.borrow() != owner
+            || !trusted_bond(&properties)
+            || properties
+                .get("Adapter")
+                .and_then(|v| v.get::<glib::variant::ObjectPath>())
+                .is_none_or(|path| path.as_str() != adapter)
+        {
+            return Err(
+                "The Bluetooth requester is not a trusted bonded device on this adapter".into(),
+            );
+        }
+        Ok(properties)
     }
 
     pub(super) fn trusted_classic(&self, path: &str, device: &Properties) -> bool {

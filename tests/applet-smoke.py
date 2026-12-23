@@ -218,7 +218,8 @@ if SEND_FILES_MENU:
     objects[SECOND_PHONE] = {"org.bluez.Device1": {
         "Address": v("s", "01:23:45:67:89:B1"), "Alias": v("s", "File phone"),
         "Icon": v("s", "phone"), "Connected": v("b", True), "Adapter": v("o", SECOND_ADAPTER),
-        "UUIDs": v("as", ["00001105-0000-1000-8000-00805F9B34FB"])}}
+        "UUIDs": v("as", ["00001105-0000-1000-8000-00805F9B34FB"])},
+        "org.bluez.Bearer.BREDR1": {"Bonded": v("b", True), "Connected": v("b", False)}}
 
 ble_link = {"gatt": False, "classic": False, "connects": 0, "scan_owner": None, "scan_stops": 0, "connect_failure": False, "busy": 1 if "--ble-busy" in sys.argv else 0, "held": False}
 
@@ -1866,10 +1867,10 @@ def worker():
             wait(lambda: captured(["--device", "01:23:45:67:89:B1", "--source", "AA:BB:CC:DD:EE:00"]), "sender used the wrong adapter")
             sender_args.unlink()
             assert not clipboard_rows(), "untrusted device advertised clipboard sharing"
-            for key, value in [("Bonded", v("b", True)), ("SecurityLevel", v("y", 4)),
-                               ("Trusted", v("b", True))]:
+            for key, value in [("Bonded", v("b", True)), ("Trusted", v("b", True))]:
                 prop_set(None, None, SECOND_PHONE, "org.bluez.Device1", key, value)
-            wait(lambda: len(clipboard_rows()) == 2, "trusted device did not gain clipboard rows")
+            wait(lambda: len(clipboard_rows()) == 2,
+                 "stale bearer state hid the trusted device's clipboard rows")
             auto = "Auto share clipboard"
             assert not clipboard_rows()[auto]["toggle_state"], "automatic sharing started enabled"
             activate("File phone", auto)

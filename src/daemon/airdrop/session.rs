@@ -333,36 +333,9 @@ impl App {
         adapter: &str,
         peer: &str,
     ) -> Result<()> {
-        // The socket has already verified authenticated Classic encryption.
-        // Query BlueZ directly instead of depending on cached bearer properties.
-        let parameters = (DEVICE,).to_variant();
-        let properties = self
-            .system
-            .call_future(
-                Some(owner),
-                peer,
-                "org.freedesktop.DBus.Properties",
-                "GetAll",
-                Some(&parameters),
-                None,
-                gio::DBusCallFlags::NONE,
-                2000,
-            )
-            .await?
-            .get::<(Properties,)>()
-            .ok_or("Invalid BlueZ device properties")?
-            .0;
-        if *self.bluez_owner.borrow() != owner
-            || !self.enabled("AirDrop")
-            || !bluetooth::trusted_bond(&properties)
-            || properties
-                .get("Adapter")
-                .and_then(|v| v.get::<glib::variant::ObjectPath>())
-                .is_none_or(|path| path.as_str() != adapter)
-        {
-            return Err(
-                "The Bluetooth requester is not a trusted bonded device on this adapter".into(),
-            );
+        self.bluetooth_bond(owner, adapter, peer).await?;
+        if !self.enabled("AirDrop") {
+            return Err("AirDrop is disabled".into());
         }
         Ok(())
     }
