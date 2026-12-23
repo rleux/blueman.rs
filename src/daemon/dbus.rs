@@ -329,6 +329,7 @@ impl App {
             });
             let air_send = airdrop_enabled && self.airdrop_peer_supported(path, props);
             let obex_send = self.enabled("StandardItems") && supports_object_push(props);
+            let clipboard = self.clipboard_rows(path, props);
             let auto_connect = self.enabled("AutoConnect")
                 && !is_iphone(props)
                 && get::<bool>(props, "Paired")
@@ -341,6 +342,7 @@ impl App {
             if !disconnect
                 && !air_send
                 && !obex_send
+                && clipboard.is_empty()
                 && !auto_connect
                 && !lock_session
                 && extras.is_empty()
@@ -368,7 +370,8 @@ impl App {
                 device.tooltip = extra.tooltip;
                 device.children.extend(extra.children);
             }
-            if !device.children.is_empty() && (air_send || obex_send || auto_connect || disconnect)
+            if !device.children.is_empty()
+                && (air_send || obex_send || !clipboard.is_empty() || auto_connect || disconnect)
             {
                 device.children.push(Row::separator(0));
             }
@@ -389,6 +392,7 @@ impl App {
                     .is_some_and(|adapter| get::<bool>(&adapter, "Powered"));
                 device.children.push(send);
             }
+            device.children.extend(clipboard);
             if auto_connect {
                 let enabled = self.connections.autoconnect_enabled(self, props);
                 let mut auto = Row::new(
@@ -540,6 +544,20 @@ impl App {
             Action::Connect(path, uuid) => self.connect_service(&path, &uuid).await?,
             Action::Launch(program) => self.launch(&program, &[]),
             Action::SendAirDrop(peer) => self.choose_airdrop_files(&peer)?,
+            Action::ShareClipboard(path) => {
+                let app = self.clone();
+                spawn(async move {
+                    if let Err(error) = app.share_clipboard(&path, None).await {
+                        app.notify(
+                            "Clipboard sharing failed",
+                            &glib::markup_escape_text(&error.to_string()),
+                            "dialog-error",
+                        );
+                    }
+                    Ok(())
+                });
+            }
+            Action::AutoShareClipboard(path, enabled) => self.set_auto_clipboard(&path, enabled)?,
             Action::SendFiles(path) => {
                 let props = self
                     .properties(&path, DEVICE)

@@ -64,6 +64,22 @@ Run the isolated regression test with:
 dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/applet-smoke.py target/debug/blueman-rs --nap
 ```
 
+## Bluetooth clipboard sharing
+
+On two Linux hosts running blueman.rs, bond and trust each host on the other,
+then connect over authenticated Bluetooth Classic. Open the connected device's
+submenu and select **Share clipboard** to send text or a PNG image up to 8 MiB.
+The applet asks for sender confirmation above one estimated second, using
+64 KiB/s as the estimated transfer rate. Clipboard sharing uses Bluetooth
+directly and works with Wi-Fi off.
+
+The receiver asks before replacing its clipboard. **Allow for This Session**
+accepts new offers from that trusted device until the applet closes. If the
+desktop supports clipboard change notifications, **Auto share clipboard**
+sends new copies to the selected device while connected. It starts unchecked
+on each applet launch and still asks the sender to confirm large transfers.
+Content received from another applet is excluded from automatic sharing.
+
 ## AirDrop mode
 
 Pair and connect the two devices in Bluetooth settings. In the paired device's submenu,
@@ -106,8 +122,10 @@ AirDrop sending.
 
 Two Linux applets can skip sender confirmation when BlueZ exposes an active
 Classic Bluetooth bond, both applets trust the peer, and the connection uses
-authenticated encryption. The Bluetooth companion listener runs while AirDrop
-is enabled, including when its Wi-Fi session is idle. A trusted request starts
+authenticated encryption. When BlueZ does not expose `SecurityLevel`, the sender
+checks the existing Classic connection through the kernel. The Bluetooth
+companion listener runs while AirDrop is enabled, including when its Wi-Fi
+session is idle. A trusted request starts
 the receiver in concurrent mode and returns its AWDL address and TLS certificate
 fingerprint. The sender verifies that fingerprint on the transfer connection
 before it offers any files. A mismatch stops the send. iPhones and peers without

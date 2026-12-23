@@ -27,7 +27,7 @@ impl Worker {
         local_name: String,
         names: Vec<String>,
         files: Vec<PathBuf>,
-        bluetooth_peer: Option<bluetooth::Peer>,
+        bluetooth_peer: Option<crate::daemon::classic_bluetooth::Peer>,
     ) -> io::Result<(Self, futures_channel::mpsc::UnboundedReceiver<Event>)> {
         let (cancel, mut canceled) = tokio::sync::watch::channel(false);
         let (events, output) = futures_channel::mpsc::unbounded();
@@ -91,7 +91,7 @@ async fn send(
     local_name: String,
     names: Vec<String>,
     files: Vec<PathBuf>,
-    bluetooth_peer: Option<bluetooth::Peer>,
+    bluetooth_peer: Option<crate::daemon::classic_bluetooth::Peer>,
     (events, confirmation): (
         &futures_channel::mpsc::UnboundedSender<Event>,
         tokio::sync::oneshot::Receiver<bool>,
@@ -163,7 +163,7 @@ async fn send(
 }
 
 async fn companion_binding(
-    peer: Option<&bluetooth::Peer>,
+    peer: Option<&crate::daemon::classic_bluetooth::Peer>,
     scope: u32,
 ) -> Option<bluetooth::Binding> {
     let peer = peer?;

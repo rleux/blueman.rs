@@ -2,7 +2,10 @@ mod agent;
 mod airdrop;
 mod autoconnect_advert;
 mod ble_pairing;
+mod bluetooth_link;
 mod bluez_cache;
+mod classic_bluetooth;
+mod clipboard;
 mod connection;
 mod dbus;
 mod edifier;
@@ -136,6 +139,7 @@ pub struct App {
     extensions: extensions::Extensions,
     sharing: network::sharing::Sharing,
     airdrop: airdrop::AirDrop,
+    clipboard: clipboard::Sharing,
     inhibition: Cell<u32>,
     plugin_window: RefCell<Option<gtk::Window>>,
     tray: RefCell<Option<crate::tray::Tray>>,
@@ -256,6 +260,7 @@ impl App {
 
     fn refresh(self: &Rc<Self>) {
         self.update_airdrop();
+        self.update_clipboard();
         self.refresh_view(None);
     }
 
@@ -806,6 +811,7 @@ pub fn run() -> Result<()> {
         extensions: extensions::Extensions::startup(inspect),
         sharing: network::sharing::Sharing::default(),
         airdrop: airdrop::AirDrop::default(),
+        clipboard: clipboard::Sharing::default(),
         inhibition: Cell::new(0),
         plugin_window: RefCell::new(None),
         tray: RefCell::new(None),
@@ -852,6 +858,7 @@ pub fn run() -> Result<()> {
     app.watch_profile_database();
     app.watch_network();
     app.watch_airdrop_service();
+    app.watch_clipboard();
     app.refresh();
     glib::source::unix_signal_add_local(1, || {
         with_app(|app| app.schedule_profile_reload());

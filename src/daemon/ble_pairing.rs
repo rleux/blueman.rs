@@ -1,8 +1,7 @@
 //! BLE-first ANCS pairing during normal adapter discoverability.
 use super::*;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-use super::autoconnect_advert::ANCS;
+use super::{autoconnect_advert::ANCS, bluetooth_link::le_connected};
 const LE_BEARER: &str = "org.bluez.Bearer.LE1";
 const ADVERTISING: &str = "org.bluez.LEAdvertisingManager1";
 
@@ -252,7 +251,7 @@ impl App {
                 .properties(&path, LE_BEARER)
                 .is_some_and(|p| get::<bool>(&p, "Connected"))
                 || get::<String>(&props, "AddressType") == "random"
-                || kernel_le_connected(&pairing.adapter, &get::<String>(&props, "Address"), false)
+                || le_connected(&pairing.adapter, &get::<String>(&props, "Address"), false)
                     .unwrap_or(false);
             if !le {
                 continue;
@@ -324,7 +323,7 @@ impl App {
             .is_some_and(|p| {
                 get::<bool>(p, "Connected") && get::<bool>(p, "Paired") && get::<bool>(p, "Bonded")
             })
-            || kernel_le_connected(adapter, &get::<String>(props, "Address"), true).unwrap_or(false)
+            || le_connected(adapter, &get::<String>(props, "Address"), true).unwrap_or(false)
     }
 
     pub(super) fn end_ble_pairing(self: &Rc<Self>, error: Option<String>, success: bool) {
@@ -534,88 +533,5 @@ impl App {
                 }
             }
         }
-    }
-}
-
-// Linux HCIGETCONNLIST is a local, read-only query; it sends no radio probes.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Connection {
-    handle: u16,
-    address: [u8; 6],
-    kind: u8,
-    outgoing: u8,
-    state: u16,
-    mode: u32,
-}
-
-fn kernel_le_connected(adapter: &str, remote: &str, encrypted: bool) -> std::io::Result<bool> {
-    #[repr(C)]
-    struct Connections {
-        adapter: u16,
-        count: u16,
-        links: [Connection; 64],
-    }
-    let invalid = || {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Invalid Bluetooth identity",
-        )
-    };
-    let adapter = adapter
-        .rsplit('/')
-        .next()
-        .and_then(|a| a.strip_prefix("hci"))
-        .and_then(|a| a.parse::<u16>().ok())
-        .ok_or_else(invalid)?;
-    let remote = address(remote).ok_or_else(invalid)?;
-    let mut bytes = [0; 6];
-    for (out, part) in bytes.iter_mut().rev().zip(remote.split(':')) {
-        *out = u8::from_str_radix(part, 16).map_err(|_| invalid())?;
-    }
-    let raw = unsafe { libc::socket(libc::AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 1) };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let mut request = Connections {
-        adapter,
-        count: 64,
-        links: [Connection::default(); 64],
-    };
-    if unsafe {
-        libc::ioctl(
-            fd.as_raw_fd(),
-            libc::_IOR::<libc::c_int>(b'H' as _, 212),
-            &mut request,
-        )
-    } < 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(request
-        .links
-        .iter()
-        .take(usize::from(request.count).min(64))
-        .any(|link| {
-            link.address == bytes
-                && link.kind == 0x80
-                && link.state == 1
-                && (!encrypted || link.mode & 4 != 0)
-        }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn linux_connection_layout_and_invalid_inputs() {
-        assert_eq!(std::mem::size_of::<Connection>(), 16);
-        assert_eq!(std::mem::offset_of!(Connection, kind), 8);
-        assert_eq!(std::mem::offset_of!(Connection, mode), 12);
-        assert!(
-            kernel_le_connected("/org/bluez/not-an-adapter", "01:23:45:67:89:AB", false).is_err()
-        );
-        assert!(kernel_le_connected("/org/bluez/hci0", "invalid", false).is_err());
     }
 }

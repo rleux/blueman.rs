@@ -1834,10 +1834,16 @@ def worker():
             def sends(name):
                 row = device(name)
                 return [child for child in row.get("submenu", []) if child.get("text") == send_label] if row else []
-            def send(name):
+            def activate(name, label):
                 row = device(name)
-                index = next(i for i, child in enumerate(row["submenu"]) if child.get("text") == send_label)
+                index = next(i for i, child in enumerate(row["submenu"]) if child.get("text") == label)
                 call(NAME, PATH, NAME, "ActivateMenuItem", "(ai)", ([row["id"], index],))
+            def send(name):
+                activate(name, send_label)
+            def clipboard_rows():
+                row = device("File phone")
+                return {child.get("text"): child for child in row["submenu"]
+                        if "clipboard" in child.get("text", "")} if row else {}
             def captured(expected):
                 if not sender_args.exists():
                     return False
@@ -1859,6 +1865,20 @@ def worker():
             send("File phone")
             wait(lambda: captured(["--device", "01:23:45:67:89:B1", "--source", "AA:BB:CC:DD:EE:00"]), "sender used the wrong adapter")
             sender_args.unlink()
+            assert not clipboard_rows(), "untrusted device advertised clipboard sharing"
+            for key, value in [("Bonded", v("b", True)), ("SecurityLevel", v("y", 4)),
+                               ("Trusted", v("b", True))]:
+                prop_set(None, None, SECOND_PHONE, "org.bluez.Device1", key, value)
+            wait(lambda: len(clipboard_rows()) == 2, "trusted device did not gain clipboard rows")
+            auto = "Auto share clipboard"
+            assert not clipboard_rows()[auto]["toggle_state"], "automatic sharing started enabled"
+            activate("File phone", auto)
+            wait(lambda: clipboard_rows()[auto]["toggle_state"], "auto share checkbox did not activate")
+            prop_set(None, None, SECOND_PHONE, "org.bluez.Device1", "Trusted", v("b", False))
+            wait(lambda: not clipboard_rows(), "untrusted device kept its clipboard actions")
+            prop_set(None, None, SECOND_PHONE, "org.bluez.Device1", "Trusted", v("b", True))
+            wait(lambda: bool(clipboard_rows()), "retrusted device did not regain clipboard actions")
+            assert not clipboard_rows()[auto]["toggle_state"], "trust revocation kept automatic sharing enabled"
             prop_set(None, None, SECOND_ADAPTER, "org.bluez.Adapter1", "Powered", v("b", False))
             wait(lambda: sends("File phone") and not sends("File phone")[0]["sensitive"], "send-files stayed enabled on an unpowered target adapter")
             assert sends("Test mouse")[0]["sensitive"], "an unrelated powered-off adapter disabled file sending"
@@ -1879,7 +1899,7 @@ def worker():
             _, stderr = process.communicate()
             assert not stderr, stderr
             process = None
-            print("PASS: per-device Object Push action, target/source arguments, capability updates and plugin/power gating")
+            print("PASS: per-device Object Push routing and power gating, clipboard rows and trust/auto-share gating")
             return
         if CONNECTIONS:
             results = []

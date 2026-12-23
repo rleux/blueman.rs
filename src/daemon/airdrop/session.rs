@@ -809,7 +809,7 @@ impl App {
                                     "The Bluetooth device disconnected during AirDrop setup".into(),
                                 );
                             }
-                            app.send_airdrop_files(names, files, app.airdrop_bluetooth_peer(&peer))
+                            app.send_airdrop_files(names, files, app.secure_classic_peer(&peer))
                         }
                         .await;
                         if let Err(error) = result {
@@ -835,33 +835,11 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn trusted_airdrop_classic(&self, path: &str, device: &Properties) -> bool {
-        bluetooth::trusted_classic(
-            device,
-            self.properties(path, "org.bluez.Bearer.BREDR1").as_ref(),
-        )
-    }
-
-    fn airdrop_bluetooth_peer(&self, path: &str) -> Option<bluetooth::Peer> {
-        let device = self.properties(path, DEVICE)?;
-        // Never initiate a new pairing or upgrade link security for this shortcut.
-        if !self.trusted_airdrop_classic(path, &device) || get::<u8>(&device, "SecurityLevel") < 3 {
-            return None;
-        }
-        let remote = address(&get::<String>(&device, "Address"))?;
-        let adapter = device.get("Adapter")?.get::<glib::variant::ObjectPath>()?;
-        let local = address(&get::<String>(
-            &self.properties(adapter.as_str(), ADAPTER)?,
-            "Address",
-        ))?;
-        Some(bluetooth::Peer { local, remote })
-    }
-
     fn send_airdrop_files(
         self: &Rc<Self>,
         names: Vec<String>,
         files: Vec<std::path::PathBuf>,
-        bluetooth: Option<bluetooth::Peer>,
+        bluetooth: Option<crate::daemon::classic_bluetooth::Peer>,
     ) -> Result<()> {
         let interface = self
             .airdrop_interface()

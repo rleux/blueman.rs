@@ -161,6 +161,8 @@ pub enum Action {
     NetworkSharing(bool),
     AirDrop(bool),
     SendAirDrop(String),
+    ShareClipboard(String),
+    AutoShareClipboard(String, bool),
     Disconnect(String),
     AutoConnect(String, bool),
     ProximityLock(String, bool),

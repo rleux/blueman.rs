@@ -457,6 +457,7 @@ impl App {
     }
 
     pub fn shutdown(&self) {
+        self.stop_clipboard();
         self.shutdown_ble_pairing();
         self.stop_autoconnect_adverts();
         self.stop_airdrop();
