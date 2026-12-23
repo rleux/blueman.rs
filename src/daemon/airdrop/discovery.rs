@@ -265,7 +265,7 @@ mod tests {
     async fn a_wrong_bluetooth_pin_rejects_the_transfer_connection() {
         use owly_airdrop::{
             driver::{
-                receiver::{Options, Receiver},
+                receiver::{Options, Receiver, ReceiverEvent},
                 sender::Payload,
                 tls::{fingerprint, Identity},
             },
@@ -274,7 +274,7 @@ mod tests {
 
         let _ = rustls::crypto::ring::default_provider().install_default();
         let identity = Identity::generate().unwrap();
-        let (receiver, _events) = Receiver::bind(
+        let (receiver, mut events) = Receiver::bind(
             "[::1]:0".parse().unwrap(),
             &identity,
             Options::new(receiver::Config::new("Paired Linux"), std::env::temp_dir()),
@@ -287,7 +287,6 @@ mod tests {
         let pin = fingerprint(&identity.cert);
         let config = sender::Config::new("ThinkPad", "test");
         let sender = Sender::new(config.clone()).unwrap().with_receiver_pin(pin);
-        assert!(sender.discover(address).await.unwrap().is_some());
 
         let mut wrong_pin = pin;
         wrong_pin[0] ^= 1;
@@ -302,6 +301,25 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            events.try_recv().is_err(),
+            "a mismatched certificate reached the receiver"
+        );
+        let payload = Payload::Urls(vec!["https://example.com".into()]);
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                sender.send(address, &payload, RECEIVER_FLAGS, None),
+                async {
+                    let Some(ReceiverEvent::Request(request)) = events.recv().await else {
+                        panic!("the pinned connection did not reach the receiver");
+                    };
+                    request.decline();
+                },
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.unwrap(), sender::Outcome::Declined);
         task.abort();
     }
 

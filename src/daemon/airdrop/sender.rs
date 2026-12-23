@@ -129,14 +129,10 @@ async fn send(
         }
     };
     let (sender, target) = if let Some(binding) = binding {
-        let pinned = sender.with_receiver_pin(binding.pin);
-        let receiver = pinned.discover(binding.address).await?.ok_or_else(|| {
-            io::Error::other("The paired device did not answer AirDrop discovery")
-        })?;
         (
-            pinned,
+            sender.with_receiver_pin(binding.pin),
             Listed {
-                name: receiver.computer_name,
+                name: names.first().cloned().unwrap_or_default(),
                 addr: binding.address,
                 flags: owly_airdrop::proto::mdns::RECEIVER_FLAGS,
             },
@@ -171,23 +167,13 @@ async fn companion_binding(
     scope: u32,
 ) -> Option<bluetooth::Binding> {
     let peer = peer?;
-    tokio::time::timeout(std::time::Duration::from_secs(8), async {
-        loop {
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                bluetooth::request(peer, scope),
-            )
-            .await
-            {
-                Ok(Ok(binding)) => return Some(binding),
-                Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => return None,
-                _ => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
-            }
-        }
-    })
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        bluetooth::request(peer, scope),
+    )
     .await
+    .ok()?
     .ok()
-    .flatten()
 }
 
 fn select_receiver(mut receivers: Vec<Listed>) -> io::Result<Listed> {

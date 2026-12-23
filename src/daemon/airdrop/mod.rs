@@ -34,6 +34,8 @@ pub(super) struct AirDrop {
     pub(super) availability_revision: Cell<u64>,
     pub(super) next: Cell<u64>,
     pub(super) monitor: RefCell<Option<Rc<monitor::Monitor>>>,
+    companion: RefCell<Option<bluetooth::Listener>>,
+    companion_waking: Cell<bool>,
     pub(super) auto_retry_after: Cell<Option<std::time::Instant>>,
     pub(super) error: RefCell<Option<String>>,
     pub(super) preparing: Cell<bool>,
@@ -166,6 +168,7 @@ impl App {
 
     pub(super) fn update_airdrop(self: &Rc<Self>) {
         self.update_airdrop_monitor();
+        self.update_airdrop_companion();
         if !self.enabled("AirDrop") {
             self.end_airdrop_session();
         }
@@ -292,6 +295,7 @@ impl App {
     }
 
     pub(super) fn stop_airdrop(&self) {
+        self.airdrop.companion.borrow_mut().take();
         let advert = self.airdrop.current.borrow_mut().take();
         self.end_airdrop_session();
         if let Some(sender) = self.airdrop.sender.borrow().as_ref() {

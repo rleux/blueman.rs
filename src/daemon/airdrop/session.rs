@@ -6,11 +6,13 @@ enum Start<'a> {
     Menu,
     Send(&'a str),
     Receive(&'a str),
+    Companion(&'a str),
 }
 
 pub(in crate::daemon) struct Session {
     pub worker: Rc<RefCell<super::worker::Worker>>,
     interface: RefCell<Option<String>>,
+    endpoint: Cell<Option<bluetooth::Endpoint>>,
     concurrent: bool,
     local_name: String,
     automatic: bool,
@@ -85,12 +87,13 @@ impl App {
     fn airdrop_setup_adapter(&self, start: Start<'_>) -> Option<String> {
         let peer = match start {
             Start::Menu => return self.airdrop_adapter(),
-            Start::Send(peer) | Start::Receive(peer) => peer,
+            Start::Send(peer) | Start::Receive(peer) | Start::Companion(peer) => peer,
         };
         let props = self.properties(peer, DEVICE)?;
         let eligible = match start {
             Start::Send(_) => self.airdrop_peer_supported(peer, &props),
             Start::Receive(_) => !get::<bool>(&props, "Blocked") && supports_airdrop(&props),
+            Start::Companion(_) => self.trusted_airdrop_classic(peer, &props),
             Start::Menu => unreachable!(),
         };
         if !eligible {
@@ -270,6 +273,44 @@ impl App {
         });
     }
 
+    pub(super) fn wake_airdrop_companion(
+        self: &Rc<Self>,
+        peer: String,
+        socket: std::os::fd::OwnedFd,
+    ) {
+        if !self.enabled("AirDrop")
+            || self
+                .airdrop_setup_adapter(Start::Companion(&peer))
+                .is_none()
+            || self.airdrop.companion_waking.replace(true)
+        {
+            return;
+        }
+        let app = self.clone();
+        let owner = self.bluez_owner.borrow().clone();
+        spawn(async move {
+            let start = Start::Companion(&peer);
+            let result = app.ensure_airdrop(start).await;
+            app.airdrop.companion_waking.set(false);
+            if result.is_ok()
+                && *app.bluez_owner.borrow() == owner
+                && app.airdrop_setup_adapter(start).is_some()
+            {
+                let endpoint = app
+                    .airdrop
+                    .session
+                    .borrow()
+                    .as_ref()
+                    .filter(|s| !s.stopping.get())
+                    .and_then(|s| s.endpoint.get());
+                if let Some(endpoint) = endpoint {
+                    bluetooth::reply(socket, endpoint)?;
+                }
+            }
+            Ok(())
+        });
+    }
+
     fn schedule_radio_stop(self: &Rc<Self>, seconds: u32) {
         if let Some(timer) = self.airdrop.service_idle.borrow_mut().take() {
             timer.remove();
@@ -360,7 +401,7 @@ impl App {
                     && matches!(report["status"].as_str(), Some("tested" | "untested"))
                     && report["missing"].as_array().is_some_and(Vec::is_empty);
                 if !concurrent {
-                    if matches!(start, Start::Receive(_)) {
+                    if matches!(start, Start::Receive(_) | Start::Companion(_)) {
                         return Err("Turn on AirDrop mode manually to allow exclusive Wi-Fi use".into());
                     }
                     if self.airdrop_setup_adapter(start).is_none() {
@@ -389,7 +430,7 @@ impl App {
                 }
                 let adapter = self.airdrop_setup_adapter(start)
                     .ok_or("The Bluetooth adapter or AirDrop peer is no longer available")?;
-                self.begin_airdrop_session(concurrent, &adapter, matches!(start, Start::Receive(_)))?;
+                self.begin_airdrop_session(concurrent, &adapter, matches!(start, Start::Receive(_) | Start::Companion(_)))?;
             }
             loop {
                 let session = self.airdrop.session.borrow().clone().ok_or_else(|| self.airdrop.error.borrow().clone().unwrap_or_else(|| "AirDrop setup failed".into()))?;
@@ -426,14 +467,7 @@ impl App {
         } else {
             alias
         };
-        let bluetooth_adapter =
-            address(&get::<String>(&props, "Address")).map(|address| bluetooth::Adapter {
-                address,
-                path: adapter.to_owned(),
-                owner: self.bluez_owner.borrow().clone(),
-            });
-        let (worker, mut events) =
-            super::worker::Worker::start(concurrent, name.clone(), bluetooth_adapter)?;
+        let (worker, mut events) = super::worker::Worker::start(concurrent, name.clone())?;
         let session = Rc::new(Session {
             worker: Rc::new(RefCell::new(worker)),
             concurrent,
@@ -441,6 +475,7 @@ impl App {
             automatic,
             idle: RefCell::new(None),
             interface: RefCell::new(None),
+            endpoint: Cell::new(None),
             stopping: Cell::new(false),
             offer: RefCell::new(None),
             incoming: RefCell::new(HashMap::new()),
@@ -453,10 +488,12 @@ impl App {
             use futures_util::StreamExt;
             let outcome = loop {
                 match events.next().await {
-                    Some(Event::Ready { interface })
-                        if !session.stopping.get() && session.interface.borrow().is_none() =>
-                    {
+                    Some(Event::Ready {
+                        interface,
+                        endpoint,
+                    }) if !session.stopping.get() && session.interface.borrow().is_none() => {
                         *session.interface.borrow_mut() = Some(interface);
+                        session.endpoint.set(Some(endpoint));
                         session.auto_stop_after(180);
                         app.refresh();
                     }
@@ -742,16 +779,20 @@ impl App {
         Ok(())
     }
 
+    pub(super) fn trusted_airdrop_classic(&self, path: &str, device: &Properties) -> bool {
+        get::<bool>(device, "Trusted")
+            && !get::<bool>(device, "Blocked")
+            && self
+                .properties(path, "org.bluez.Bearer.BREDR1")
+                .is_some_and(|classic| {
+                    get::<bool>(&classic, "Bonded") && get::<bool>(&classic, "Connected")
+                })
+    }
+
     fn airdrop_bluetooth_peer(&self, path: &str) -> Option<bluetooth::Peer> {
         let device = self.properties(path, DEVICE)?;
-        let classic = self.properties(path, "org.bluez.Bearer.BREDR1")?;
         // Never initiate a new pairing or upgrade link security for this shortcut.
-        if !get::<bool>(&device, "Trusted")
-            || get::<bool>(&device, "Blocked")
-            || get::<u8>(&device, "SecurityLevel") < 3
-            || !get::<bool>(&classic, "Bonded")
-            || !get::<bool>(&classic, "Connected")
-        {
+        if !self.trusted_airdrop_classic(path, &device) || get::<u8>(&device, "SecurityLevel") < 3 {
             return None;
         }
         let remote = address(&get::<String>(&device, "Address"))?;

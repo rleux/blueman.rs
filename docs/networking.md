@@ -106,12 +106,13 @@ AirDrop sending.
 
 Two Linux applets can skip sender confirmation when BlueZ exposes an active
 Classic Bluetooth bond, both applets trust the peer, and the connection uses
-authenticated encryption. The receiving
-applet shares its current AWDL address and TLS certificate fingerprint over
-Bluetooth. The sender checks the fingerprint on both discovery and transfer
-connections. A fingerprint mismatch stops that send. iPhones and peers without
-the companion service use the normal confirmation. Incoming offers still
-require acceptance.
+authenticated encryption. The Bluetooth companion listener runs while AirDrop
+is enabled, including when its Wi-Fi session is idle. A trusted request starts
+the receiver in concurrent mode and returns its AWDL address and TLS certificate
+fingerprint. The sender verifies that fingerprint on the transfer connection
+before it offers any files. A mismatch stops the send. iPhones and peers without
+the companion service use the normal discovery and confirmation path. Incoming
+offers still require acceptance.
 
 AirDrop setup reports failures. Individual incoming/outgoing transfers have replaceable desktop
 notifications. Uploads show byte counts and a

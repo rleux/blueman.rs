@@ -24,6 +24,7 @@ use std::{
 pub enum Event {
     Ready {
         interface: String,
+        endpoint: bluetooth::Endpoint,
     },
     Offer(owly_airdrop::driver::receiver::Request),
     Progress {
@@ -51,7 +52,6 @@ impl Worker {
     pub(super) fn start(
         concurrent: bool,
         name: String,
-        adapter: Option<bluetooth::Adapter>,
     ) -> io::Result<(Self, futures_channel::mpsc::UnboundedReceiver<Event>)> {
         let directory = gtk::glib::user_special_dir(gtk::glib::UserDirectory::Downloads)
             .ok_or_else(|| io::Error::other("XDG Downloads directory is unavailable"))?;
@@ -80,7 +80,6 @@ impl Worker {
                             interface,
                             name,
                             directory,
-                            adapter,
                             &events,
                             &mut incoming_commands,
                             &cancel,
@@ -123,7 +122,6 @@ async fn receive(
     interface: &str,
     name: String,
     directory: PathBuf,
-    adapter: Option<bluetooth::Adapter>,
     events: &futures_channel::mpsc::UnboundedSender<Event>,
     commands: &mut tokio::sync::mpsc::UnboundedReceiver<u64>,
     stopped: &AtomicBool,
@@ -184,17 +182,11 @@ async fn receive(
         };
         emit(Event::Ready {
             interface: interface.to_owned(),
+            endpoint: bluetooth::Endpoint {
+                ip: address,
+                pin: owly_airdrop::driver::tls::fingerprint(&identity.cert),
+            },
         })?;
-        let companion = async {
-            if let Some(adapter) = adapter {
-                let pin = owly_airdrop::driver::tls::fingerprint(&identity.cert);
-                bluetooth::serve(adapter, address, pin).await
-            } else {
-                Ok(())
-            }
-        };
-        tokio::pin!(companion);
-        let mut companion_running = true;
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let health = watch_link(radio, lease);
         tokio::pin!(health);
@@ -202,7 +194,6 @@ async fn receive(
             let event = tokio::select! {
                 _ = tick.tick() => { if stopped.load(Ordering::Relaxed) { return Ok(()); } continue; }
                 result = &mut health => return result,
-                _ = &mut companion, if companion_running => { companion_running = false; continue; }
                 Some(id) = commands.recv() => { let _ = cancellations.send(id); continue; }
                 event = input.recv() => event,
             };

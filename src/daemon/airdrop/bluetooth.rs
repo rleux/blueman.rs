@@ -1,15 +1,16 @@
 //! Exchange the AirDrop endpoint and certificate pin over a bonded Classic link.
 use std::{
+    cell::Cell,
     io,
     net::{Ipv6Addr, SocketAddrV6},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    time::Duration,
+    rc::Rc,
 };
 
 use owly_airdrop::driver::tls::CertificateFingerprint;
-use tokio::{io::unix::AsyncFd, time::timeout};
+use tokio::io::unix::AsyncFd;
 
-use super::discovery::APPLET_PORT;
+use super::{discovery::APPLET_PORT, *};
 
 // Applet-private Classic L2CAP PSM. One packet: version, IPv6 octets, SHA-256 pin.
 const PSM: u16 = 0xd0b7;
@@ -19,10 +20,17 @@ const SOL_BLUETOOTH: libc::c_int = 274;
 const BT_SECURITY: libc::c_int = 4;
 const BT_SECURITY_HIGH: u8 = 3;
 
-pub(super) struct Adapter {
-    pub address: String,
-    pub path: String,
-    pub owner: String,
+pub(super) struct Listener {
+    adapter: String,
+    owner: String,
+    source: Option<glib::SourceId>,
+    finished: Rc<Cell<bool>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Endpoint {
+    pub ip: Ipv6Addr,
+    pub pin: CertificateFingerprint,
 }
 
 pub(super) struct Peer {
@@ -202,72 +210,143 @@ fn binding(packet: &[u8; SIZE], scope: u32) -> io::Result<Binding> {
     })
 }
 
-pub(super) async fn serve(
-    adapter: Adapter,
-    ip: Ipv6Addr,
-    pin: CertificateFingerprint,
-) -> io::Result<()> {
-    let listener = register(socket(&adapter.address, PSM)?)?;
-    if unsafe { libc::listen(listener.as_raw_fd(), 4) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let bus = zbus::Connection::system().await.map_err(io::Error::other)?;
-    let mut packet = [0; SIZE];
-    packet[..4].copy_from_slice(VERSION);
-    packet[4..20].copy_from_slice(&ip.octets());
-    packet[20..].copy_from_slice(&pin);
-    loop {
-        let mut ready = listener.readable().await?;
-        let accepted = ready.try_io(|fd| {
-            let mut peer = SocketAddress::new("00:00:00:00:00:00", 0)?;
-            let mut length = SocketAddress::len();
-            let socket = unsafe {
-                libc::accept4(
-                    fd.as_raw_fd(),
-                    std::ptr::from_mut(&mut peer).cast(),
-                    &mut length,
-                    libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                )
-            };
-            if socket < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok((unsafe { OwnedFd::from_raw_fd(socket) }, peer))
-        });
-        let (socket, peer) = match accepted {
-            Ok(result) => result?,
-            Err(_) => continue,
+impl App {
+    pub(super) fn update_airdrop_companion(self: &Rc<Self>) {
+        let owner = self.bluez_owner.borrow().clone();
+        let wanted = if self.enabled("AirDrop")
+            && self.airdrop.daemon_available.get()
+            && !owner.is_empty()
+        {
+            self.airdrop_adapter().filter(|adapter| {
+                self.objects.borrow().iter().any(|(path, object)| {
+                    object.get(DEVICE).is_some_and(|props| {
+                        props
+                            .get("Adapter")
+                            .and_then(|v| v.get::<glib::variant::ObjectPath>())
+                            .is_some_and(|connected_adapter| connected_adapter.as_str() == adapter)
+                            && self.trusted_airdrop_classic(path, props)
+                    })
+                })
+            })
+        } else {
+            None
         };
-        if check_security(&socket).is_err() {
-            continue;
+        let mut listener = self.airdrop.companion.borrow_mut();
+        if listener.as_ref().is_some_and(|listener| {
+            listener.owner == owner && wanted.as_ref() == Some(&listener.adapter)
+        }) {
+            return;
         }
-        let path = peer.device_path(&adapter.path);
-        let authorized = timeout(
-            Duration::from_secs(2),
-            trusted_peer(&bus, &adapter.owner, &path),
-        )
-        .await;
-        if matches!(authorized, Ok(Ok(true))) && check_security(&socket).is_ok() {
-            // One seqpacket fits the L2CAP MTU. A dropped response keeps confirmation enabled.
-            unsafe {
-                libc::send(
-                    socket.as_raw_fd(),
-                    packet.as_ptr().cast(),
-                    SIZE,
-                    libc::MSG_NOSIGNAL,
-                )
-            };
+        listener.take();
+        if let Some(adapter) = wanted {
+            let address = self
+                .properties(&adapter, ADAPTER)
+                .map(|props| get::<String>(&props, "Address"))
+                .unwrap_or_default();
+            *listener = Some(Listener::start(&address, adapter, owner));
         }
     }
 }
 
-async fn trusted_peer(bus: &zbus::Connection, owner: &str, path: &str) -> zbus::Result<bool> {
-    let device = zbus::Proxy::new(bus, owner, path, "org.bluez.Device1").await?;
-    let bearer = zbus::Proxy::new(bus, owner, path, "org.bluez.Bearer.BREDR1").await?;
-    Ok(device.get_property::<bool>("Trusted").await?
-        && !device.get_property::<bool>("Blocked").await?
-        && bearer.get_property::<bool>("Bonded").await?
-        && bearer.get_property::<bool>("Connected").await?)
+impl Listener {
+    fn start(address: &str, adapter: String, owner: String) -> Self {
+        let finished = Rc::new(Cell::new(false));
+        let source = match socket(address, PSM).and_then(|fd| {
+            if unsafe { libc::listen(fd.as_raw_fd(), 4) } < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(fd)
+            }
+        }) {
+            Ok(fd) => {
+                let adapter = adapter.clone();
+                let owner = owner.clone();
+                let finished = finished.clone();
+                Some(glib::source::unix_fd_add_local(
+                    fd.as_raw_fd(),
+                    glib::IOCondition::IN | glib::IOCondition::ERR | glib::IOCondition::HUP,
+                    move |_, condition| {
+                        if condition.intersects(glib::IOCondition::ERR | glib::IOCondition::HUP) {
+                            finished.set(true);
+                            return glib::ControlFlow::Break;
+                        }
+                        if let Ok((socket, peer)) = accept(&fd) {
+                            if check_security(&socket).is_ok() {
+                                with_app(|app| {
+                                    if *app.bluez_owner.borrow() == owner {
+                                        app.wake_airdrop_companion(
+                                            peer.device_path(&adapter),
+                                            socket,
+                                        );
+                                    }
+                                });
+                            }
+                        }
+                        glib::ControlFlow::Continue
+                    },
+                ))
+            }
+            Err(error) => {
+                eprintln!("AirDrop: Bluetooth companion listener unavailable: {error}");
+                None
+            }
+        };
+        Self {
+            adapter,
+            owner,
+            source,
+            finished,
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        if let Some(source) = self.source.take().filter(|_| !self.finished.get()) {
+            source.remove();
+        }
+    }
+}
+
+fn accept(fd: &OwnedFd) -> io::Result<(OwnedFd, SocketAddress)> {
+    let mut peer = SocketAddress::new("00:00:00:00:00:00", 0)?;
+    let mut length = SocketAddress::len();
+    let socket = unsafe {
+        libc::accept4(
+            fd.as_raw_fd(),
+            std::ptr::from_mut(&mut peer).cast(),
+            &mut length,
+            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+        )
+    };
+    if socket < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((unsafe { OwnedFd::from_raw_fd(socket) }, peer))
+}
+
+pub(super) fn reply(socket: OwnedFd, endpoint: Endpoint) -> io::Result<()> {
+    check_security(&socket)?;
+    let mut packet = [0; SIZE];
+    packet[..4].copy_from_slice(VERSION);
+    packet[4..20].copy_from_slice(&endpoint.ip.octets());
+    packet[20..].copy_from_slice(&endpoint.pin);
+    // One seqpacket fits the L2CAP MTU. A dropped response keeps confirmation enabled.
+    let length = unsafe {
+        libc::send(
+            socket.as_raw_fd(),
+            packet.as_ptr().cast(),
+            SIZE,
+            libc::MSG_NOSIGNAL,
+        )
+    };
+    if length == SIZE as isize {
+        Ok(())
+    } else if length < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Err(io::Error::other("Incomplete AirDrop Bluetooth binding"))
+    }
 }
 
 #[cfg(test)]
