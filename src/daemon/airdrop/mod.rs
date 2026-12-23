@@ -1,5 +1,6 @@
 //! AirDrop's anonymous BLE sender trigger. Wire layout follows Owly's BLE-1–5:
 //! https://github.com/t4t5/owly/blob/21171d8f9a08bfa2c625a1fa338e877a67913e54/docs/SPEC.md#2-trigger-layer-bluetooth-le
+mod bluetooth;
 mod discovery;
 mod monitor;
 mod progress;

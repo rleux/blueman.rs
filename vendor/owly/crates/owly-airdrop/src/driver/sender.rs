@@ -19,7 +19,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
-use super::tls::{self, Identity};
+use super::tls::{self, CertificateFingerprint, Identity};
 use crate::proto::archive::compress::{Compressor, Encoder};
 use crate::proto::archive::cpio::{self, Entry};
 use crate::proto::archive::extract::RelPath;
@@ -61,6 +61,7 @@ pub enum Event {
 pub struct Sender {
     config: Config,
     connector: TlsConnector,
+    receiver_pin: Option<CertificateFingerprint>,
 }
 
 impl Sender {
@@ -75,7 +76,14 @@ impl Sender {
         Ok(Sender {
             config,
             connector: TlsConnector::from(tls::client_config(identity)?),
+            receiver_pin: None,
         })
+    }
+
+    /// Require this peer certificate on every connection, before any HTTP request.
+    pub fn with_receiver_pin(mut self, pin: CertificateFingerprint) -> Self {
+        self.receiver_pin = Some(pin);
+        self
     }
 
     async fn connect(&self, addr: SocketAddrV6) -> io::Result<TlsStream<TcpStream>> {
@@ -83,12 +91,27 @@ impl Sender {
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
         stream.set_nodelay(true)?;
-        timeout(
+        let tls = timeout(
             CONNECT_TIMEOUT,
             self.connector.connect(tls::server_name(), stream),
         )
         .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        if let Some(pin) = self.receiver_pin {
+            let actual = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certificates| certificates.first())
+                .map(tls::fingerprint);
+            if actual != Some(pin) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "AirDrop certificate does not match the paired Bluetooth device",
+                ));
+            }
+        }
+        Ok(tls)
     }
 
     /// `/Discover` on a connection of its own (DISCOVERING in §8.1).

@@ -303,24 +303,21 @@ impl App {
         }
         if self.enabled("AirDrop") {
             menu.push(Rc::new(self.airdrop_row()));
-            menu.push(Rc::new(self.airdrop_find_row()));
-            menu.extend(self.airdrop_peer_rows().into_iter().map(Rc::new));
         }
         if self.enabled("StandardItems") {
             menu.push(STANDARD_START.with(Rc::clone));
         }
+        let airdrop_enabled = self.enabled("AirDrop") && self.enabled("StandardItems");
+        let devices = || {
+            connected
+                .iter()
+                .filter(|(path, props)| !self.is_extension_control(path, props))
+                .take(256)
+        };
         let mut device_extras = self.extension_rows();
         let mut device_ids = self.device_menu_ids.borrow_mut();
-        device_ids.retain(|path, _| {
-            connected.iter().any(|(current, props)| {
-                current == path && !self.is_extension_control(current, props)
-            })
-        });
-        for (path, props) in connected
-            .iter()
-            .filter(|(path, props)| !self.is_extension_control(path, props))
-            .take(256)
-        {
+        device_ids.retain(|path, _| devices().any(|(current, _)| current == path));
+        for (path, props) in devices() {
             let mut extras = Vec::new();
             device_extras.retain(|(device, row)| {
                 if device == path {
@@ -330,9 +327,8 @@ impl App {
                     true
                 }
             });
-            let air_send = self.enabled("AirDrop") && supports_airdrop(props);
-            let send_files =
-                self.enabled("StandardItems") && (supports_object_push(props) || air_send);
+            let air_send = airdrop_enabled && self.airdrop_peer_supported(path, props);
+            let obex_send = self.enabled("StandardItems") && supports_object_push(props);
             let auto_connect = self.enabled("AutoConnect")
                 && !is_iphone(props)
                 && get::<bool>(props, "Paired")
@@ -341,8 +337,10 @@ impl App {
                     .any(|uuid| short_uuid(uuid) == Some(0x1812));
             let lock_session =
                 is_iphone(props) && (self.enabled("ANCS") || self.proximity_lock.enabled(props));
-            if !self.enabled("DisconnectItems")
-                && !send_files
+            let disconnect = self.enabled("DisconnectItems");
+            if !disconnect
+                && !air_send
+                && !obex_send
                 && !auto_connect
                 && !lock_session
                 && extras.is_empty()
@@ -370,29 +368,26 @@ impl App {
                 device.tooltip = extra.tooltip;
                 device.children.extend(extra.children);
             }
-            if !device.children.is_empty()
-                && (send_files || auto_connect || self.enabled("DisconnectItems"))
+            if !device.children.is_empty() && (air_send || obex_send || auto_connect || disconnect)
             {
                 device.children.push(Row::separator(0));
             }
-            if send_files {
-                if air_send {
-                    device.children.push(self.airdrop_send_row(path));
-                }
-                if supports_object_push(props) {
-                    let mut send = Row::new(
-                        0,
-                        "Send _Files…",
-                        "blueman-send-symbolic",
-                        Action::SendFiles(path.clone()),
-                    );
-                    send.sensitive = props
-                        .get("Adapter")
-                        .and_then(|value| value.get::<glib::variant::ObjectPath>())
-                        .and_then(|adapter| self.properties(adapter.as_str(), ADAPTER))
-                        .is_some_and(|adapter| get::<bool>(&adapter, "Powered"));
-                    device.children.push(send);
-                }
+            if air_send {
+                device.children.push(self.airdrop_send_row(path));
+            }
+            if obex_send {
+                let mut send = Row::new(
+                    0,
+                    "Send _Files…",
+                    "blueman-send-symbolic",
+                    Action::SendFiles(path.clone()),
+                );
+                send.sensitive = props
+                    .get("Adapter")
+                    .and_then(|value| value.get::<glib::variant::ObjectPath>())
+                    .and_then(|adapter| self.properties(adapter.as_str(), ADAPTER))
+                    .is_some_and(|adapter| get::<bool>(&adapter, "Powered"));
+                device.children.push(send);
             }
             if auto_connect {
                 let enabled = self.connections.autoconnect_enabled(self, props);
@@ -425,7 +420,7 @@ impl App {
                 }.into());
                 device.children.push(lock);
             }
-            if self.enabled("DisconnectItems") && get::<bool>(props, "Connected") {
+            if disconnect {
                 device.children.push(Row::new(
                     0,
                     "Disconnect",
@@ -544,9 +539,7 @@ impl App {
             Action::Disconnect(path) => self.disconnect_service(&path, ALL_PROFILES, 0).await?,
             Action::Connect(path, uuid) => self.connect_service(&path, &uuid).await?,
             Action::Launch(program) => self.launch(&program, &[]),
-            Action::FindAirDropDevices => self.find_airdrop_devices()?,
             Action::SendAirDrop(peer) => self.choose_airdrop_files(&peer)?,
-            Action::SendAirDropTo(address) => self.choose_airdrop_peer_files(address)?,
             Action::SendFiles(path) => {
                 let props = self
                     .properties(&path, DEVICE)

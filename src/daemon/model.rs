@@ -72,6 +72,28 @@ pub fn supports_airdrop(props: &Properties) -> bool {
     false
 }
 
+pub fn airdrop_send_candidate(props: &Properties, has_le_bearer: bool) -> bool {
+    if !get::<bool>(props, "Paired")
+        || !get::<bool>(props, "Connected")
+        || get::<bool>(props, "Blocked")
+    {
+        return false;
+    }
+    if supports_airdrop(props) {
+        return true;
+    }
+    let uuids: Vec<_> = get::<Vec<String>>(props, "UUIDs")
+        .iter()
+        .filter_map(|uuid| short_uuid(uuid))
+        .collect();
+    let major_class = (get::<u32>(props, "Class") >> 8) & 0x1f;
+    // LE is enough to try discovery. Exclude devices identified as peripherals.
+    (has_le_bearer || uuids.iter().any(|id| matches!(id, 0x1800 | 0x1801)))
+        && !uuids.iter().any(|id| matches!(id, 0x1124 | 0x1812))
+        && matches!(major_class, 0 | 1 | 2)
+        && !get::<String>(props, "Icon").starts_with("audio-")
+}
+
 pub fn is_iphone(props: &Properties) -> bool {
     get::<bool>(props, "Paired")
         && (get::<String>(props, "Name")
@@ -138,9 +160,7 @@ pub enum Action {
     Discoverable,
     NetworkSharing(bool),
     AirDrop(bool),
-    FindAirDropDevices,
     SendAirDrop(String),
-    SendAirDropTo(std::net::SocketAddrV6),
     Disconnect(String),
     AutoConnect(String, bool),
     ProximityLock(String, bool),
@@ -245,6 +265,22 @@ pub struct View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paired_le_computers_can_try_airdrop_before_discovery() {
+        let mut props = Properties::from([("Paired".into(), true.to_variant())]);
+        assert!(!airdrop_send_candidate(&props, true));
+        props.insert("Connected".into(), true.to_variant());
+        assert!(airdrop_send_candidate(&props, true));
+        assert!(!airdrop_send_candidate(&props, false));
+        props.insert(
+            "UUIDs".into(),
+            vec!["00001812-0000-1000-8000-00805f9b34fb"].to_variant(),
+        );
+        assert!(!airdrop_send_candidate(&props, true));
+        props.insert("Paired".into(), false.to_variant());
+        assert!(!airdrop_send_candidate(&props, true));
+    }
+
     #[test]
     fn airdrop_support_comes_from_the_advertisement() {
         use owly_airdrop::proto::ble::{Advert, APPLE_COMPANY_ID};

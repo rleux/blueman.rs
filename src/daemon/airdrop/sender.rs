@@ -1,36 +1,16 @@
 //! Outgoing AirDrop discovery and transfers on an owned worker thread.
-use super::discovery::{find_receiver, same_name, Interface, Lease, Listed};
+use super::bluetooth;
+use super::discovery::{list_receivers, Interface, Listed};
 use owly_airdrop::{
     driver::sender::{Event as TransferEvent, Payload, Sender},
     proto::sender::{Config, Outcome},
 };
-use std::{io, path::PathBuf, time::Duration};
-
-#[derive(Clone)]
-pub enum Target {
-    BluetoothName(String),
-    Discovered(Listed),
-}
-
-impl Target {
-    pub fn name(&self) -> &str {
-        match self {
-            Self::BluetoothName(name) => name,
-            Self::Discovered(peer) => &peer.name,
-        }
-    }
-}
+use std::{io, net::SocketAddrV6, path::PathBuf};
 
 pub enum Event {
-    RecipientFound {
-        name: String,
-        address: std::net::SocketAddrV6,
-    },
+    RecipientFound { name: String, address: SocketAddrV6 },
     Asking,
-    Progress {
-        bytes: u64,
-        total: u64,
-    },
+    Progress { bytes: u64, total: u64 },
     Finished(Result<Outcome, String>),
     Canceled,
 }
@@ -42,11 +22,12 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn start(
+    pub(super) fn start(
         interface: String,
         local_name: String,
-        peer: Target,
+        names: Vec<String>,
         files: Vec<PathBuf>,
+        bluetooth_peer: Option<bluetooth::Peer>,
     ) -> io::Result<(Self, futures_channel::mpsc::UnboundedReceiver<Event>)> {
         let (cancel, mut canceled) = tokio::sync::watch::channel(false);
         let (events, output) = futures_channel::mpsc::unbounded();
@@ -62,7 +43,7 @@ impl Worker {
                         tokio::select! {
                             biased;
                             _ = canceled.changed() => Ok(Event::Canceled),
-                            result = send(&interface, local_name, peer, files, &events, confirmed) =>
+                            result = send(&interface, local_name, names, files, bluetooth_peer, (&events, confirmed)) =>
                                 Ok(Event::Finished(result.map_err(|e| e.to_string()))),
                         }
                     })
@@ -108,10 +89,13 @@ impl Drop for Worker {
 async fn send(
     interface: &str,
     local_name: String,
-    peer: Target,
+    names: Vec<String>,
     files: Vec<PathBuf>,
-    events: &futures_channel::mpsc::UnboundedSender<Event>,
-    confirmation: tokio::sync::oneshot::Receiver<bool>,
+    bluetooth_peer: Option<bluetooth::Peer>,
+    (events, confirmation): (
+        &futures_channel::mpsc::UnboundedSender<Event>,
+        tokio::sync::oneshot::Receiver<bool>,
+    ),
 ) -> io::Result<Outcome> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let iface = Interface::lookup(interface)?;
@@ -127,31 +111,43 @@ async fn send(
         local_name,
         owly_airdrop::proto::mdns::service_id(tag),
     ))?;
-    let target = match peer {
-        Target::BluetoothName(name) => {
-            let lease = Lease::find(interface).await.map_err(io::Error::other)?;
-            find_receiver(&iface, &sender, &lease, &name, Duration::from_secs(30)).await?
-        }
-        Target::Discovered(peer) => {
-            let answer = tokio::time::timeout(Duration::from_secs(5), sender.discover(peer.addr))
-                .await
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "The selected receiver stopped responding",
-                    )
-                })??;
-            if !answer.is_some_and(|answer| same_name(&peer.name, &answer.computer_name)) {
-                return Err(io::Error::other(
-                    "The selected receiver changed. Find nearby AirDrop devices again.",
-                ));
+    let (binding, receivers) = {
+        let discovery = list_receivers(&iface, &sender, interface, &names);
+        let companion = companion_binding(bluetooth_peer.as_ref(), iface.index);
+        tokio::pin!(discovery, companion);
+        tokio::select! {
+            result = &mut discovery => match companion.await {
+                Some(binding) => (Some(binding), Vec::new()),
+                None => (None, result?),
+            },
+            binding = &mut companion => {
+                match binding {
+                    Some(binding) => (Some(binding), Vec::new()),
+                    None => (None, discovery.await?),
+                }
             }
-            peer
         }
     };
-    if !confirm_recipient(&target, events, confirmation).await {
-        return Ok(Outcome::Declined);
-    }
+    let (sender, target) = if let Some(binding) = binding {
+        let pinned = sender.with_receiver_pin(binding.pin);
+        let receiver = pinned.discover(binding.address).await?.ok_or_else(|| {
+            io::Error::other("The paired device did not answer AirDrop discovery")
+        })?;
+        (
+            pinned,
+            Listed {
+                name: receiver.computer_name,
+                addr: binding.address,
+                flags: owly_airdrop::proto::mdns::RECEIVER_FLAGS,
+            },
+        )
+    } else {
+        let target = select_receiver(receivers)?;
+        if !confirm_recipient(&target, events, confirmation).await {
+            return Ok(Outcome::Declined);
+        }
+        (sender, target)
+    };
     let (progress, mut updates) = tokio::sync::mpsc::unbounded_channel();
     let transfer = sender.send(target.addr, &payload, target.flags, Some(progress));
     tokio::pin!(transfer);
@@ -168,6 +164,39 @@ async fn send(
         }
     };
     Ok(outcome)
+}
+
+async fn companion_binding(
+    peer: Option<&bluetooth::Peer>,
+    scope: u32,
+) -> Option<bluetooth::Binding> {
+    let peer = peer?;
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                bluetooth::request(peer, scope),
+            )
+            .await
+            {
+                Ok(Ok(binding)) => return Some(binding),
+                Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => return None,
+                _ => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn select_receiver(mut receivers: Vec<Listed>) -> io::Result<Listed> {
+    if receivers.len() != 1 {
+        return Err(io::Error::other(
+            "Several AirDrop receivers match this device. Give the intended receiver a unique name and retry."
+        ));
+    }
+    Ok(receivers.remove(0))
 }
 
 async fn confirm_recipient(
@@ -190,6 +219,7 @@ async fn confirm_recipient(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn recipient_gate_requires_explicit_acceptance() {
@@ -220,13 +250,29 @@ mod tests {
     }
 
     #[test]
+    fn discovery_requires_an_unambiguous_receiver() {
+        let peer = |address: &str| Listed {
+            name: "Linux".into(),
+            addr: address.parse().unwrap(),
+            flags: 0,
+        };
+        let receiver = peer("[fe80::1%1]:8771");
+        assert_eq!(
+            select_receiver(vec![receiver.clone()]).unwrap().addr,
+            receiver.addr
+        );
+        assert!(select_receiver(vec![receiver, peer("[fe80::2%1]:8771")]).is_err());
+    }
+
+    #[test]
     fn worker_reports_discovery_setup_failure_and_joins() {
         use futures_util::StreamExt;
         let (mut worker, mut events) = Worker::start(
             "missing-awdl".into(),
             "Bluetooth host".into(),
-            Target::BluetoothName("Test phone".into()),
+            vec!["Test phone".into()],
             vec![PathBuf::from("test-file")],
+            None,
         )
         .unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()

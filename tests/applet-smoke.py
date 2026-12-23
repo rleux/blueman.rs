@@ -1015,25 +1015,33 @@ def worker():
             wait(lambda: row() and row()['sensitive'], 'radio service availability missing')
             menu = call(NAME,PATH,NAME,'GetMenu')[0]
             assert not any(r.get('text')=='Send _files via AirDrop…' for r in menu)
-            find = next(r for r in menu if r.get('text')=='_Find AirDrop devices…')
-            assert find['sensitive'], 'AirDrop discovery action disabled'
+            assert not any('Find AirDrop devices' in r.get('text', '') for r in menu)
             if '--airdrop-idle' in sys.argv:
                 call('org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','RequestName','(su)',('org.freedesktop.systemd1',0))
-            assert linux_send() is None, 'AirDrop guessed support from device identity'
-            data = v('a{qv}', {0x004c: v('ay', [0x05, 0x12, 0x40, *([0]*7), 3, *([0]*9)])})
+            assert linux_send() is None, 'unpaired Linux device had an AirDrop send action'
+            prop_set(None, None, RECENT, 'org.bluez.Device1', 'Paired', v('b', True))
+            assert linux_send() is None, 'Classic-only device had an AirDrop send action'
+            bearer = 'org.bluez.Bearer.LE1'
+            objects[RECENT][bearer] = {'Connected':v('b',False), 'Paired':v('b',True)}
+            bus.emit_signal(None, '/', 'org.freedesktop.DBus.ObjectManager', 'InterfacesAdded',
+                v('(oa{sa{sv}})', (RECENT, {bearer:objects[RECENT][bearer]})))
+            assert linux_send() is None, 'disconnected LE device had an AirDrop send action'
             prop_set(None, None, RECENT, 'org.bluez.Device1', 'Connected', v('b', True))
-            prop_set(None, None, RECENT, 'org.bluez.Device1', 'ManufacturerData', data)
-            wait(lambda: linux_send() is not None, 'AirDrop submenu did not follow the Linux peer advertisement')
-            call(NAME, PATH, NAME, 'ActivateMenuItem', '(ai)', ([linux_row()['id'], linux_send()],))
-            focus('Send files via AirDrop')
+            wait(lambda: linux_send() is not None, 'connected paired device lacked AirDrop send before discovery')
+            def choose_files():
+                call(NAME, PATH, NAME, 'ActivateMenuItem', '(ai)', ([linux_row()['id'], linux_send()],))
+                focus('Send files via AirDrop')
+            choose_files()
             keys(0xff1b)
             wait(lambda: not window('Send files via AirDrop'), 'file chooser did not cancel')
             assert not any(m == 'ProbeMode' for m, _ in calls), 'opening file chooser activated radio'
-            prop_set(None, None, RECENT, 'org.bluez.Device1', 'ManufacturerData', v('a{qv}', {}))
-            wait(lambda: linux_send() is None, 'AirDrop action survived loss of the peer advertisement')
-            prop_set(None, None, RECENT, 'org.bluez.Device1', 'ManufacturerData', data)
             prop_set(None, None, RECENT, 'org.bluez.Device1', 'Connected', v('b', False))
+            wait(lambda: linux_send() is None, 'AirDrop send remained after Bluetooth disconnected')
+            data = v('a{qv}', {0x004c: v('ay', [0x05, 0x12, 0x40, *([0]*7), 3, *([0]*9)])})
             if AUTO_RECEIVE:
+                prop_set(None, None, RECENT, 'org.bluez.Device1', 'Paired', v('b', False))
+                prop_set(None, None, RECENT, 'org.bluez.Device1', 'ManufacturerData', data)
+                wait(lambda: linux_send() is None, 'unpaired sender had a send action')
                 wait(lambda: air_monitor, 'receive monitor missing')
                 def detect(peer):
                     call(air_monitor['owner'], air_monitor['path'], ADV_MONITOR, 'DeviceFound', '(o)', (peer,))
@@ -1052,8 +1060,6 @@ def worker():
             else:
                 toggle()
                 wait(lambda: noticed('AirDrop failed'), 'embedded receiver startup failure missing')
-                call(NAME, PATH, NAME, 'ActivateMenuItem', '(ai)', ([find['id']],))
-                wait(lambda: noticed('AirDrop discovery failed'), 'discovery startup failure missing')
             wait(lambda: row()['toggle_state']==0, 'failed worker left mode active')
             if '--airdrop-auto-unavailable' not in sys.argv:
                 assert 'release' in radio_calls, radio_calls

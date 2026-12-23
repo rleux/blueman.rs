@@ -1,4 +1,5 @@
 //! AirDrop discovery shared by the applet's outgoing worker.
+use futures_util::{stream, StreamExt};
 use owly_airdrop::{
     driver::{mdns::Mdns, sender::Sender},
     proto::mdns::{BrowseEvent, RECEIVER_FLAGS, SUPPORTS_DVZIP},
@@ -6,12 +7,13 @@ use owly_airdrop::{
 use owly_awdl::MacAddr;
 use owlyd::api::{self, LinkInfo, RadioProxy};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     net::{Ipv6Addr, SocketAddrV6},
     time::Duration,
 };
 const AIRDROP_PORT: u16 = 8770;
+pub(super) const APPLET_PORT: u16 = 8771;
 pub(in crate::daemon) struct Interface {
     pub index: u32,
     pub address: Ipv6Addr,
@@ -61,116 +63,11 @@ impl Lease {
     }
 }
 
-pub(in crate::daemon) async fn find_receiver(
-    iface: &Interface,
-    sender: &Sender,
-    lease: &Lease,
-    to: &str,
-    limit: Duration,
-) -> io::Result<Listed> {
-    let deadline = tokio::time::Instant::now() + limit;
-    let by_mdns = browse_receiver(iface, sender, to, limit);
-    let by_peers = find_peer(iface, sender, lease, to, deadline);
-    tokio::pin!(by_mdns, by_peers);
-    let (mut mdns_done, mut peers_failed) = (false, None);
-    loop {
-        tokio::select! {
-            r = &mut by_mdns, if !mdns_done => match r {
-                Ok(found) => return Ok(found),
-                Err(e) => {
-                    if e.kind() != io::ErrorKind::TimedOut {
-                        eprintln!("not browsing mDNS: {e}");
-                    }
-                    mdns_done = true;
-                }
-            },
-            r = &mut by_peers, if peers_failed.is_none() => match r {
-                Ok(found) => return Ok(found),
-                Err(e) => peers_failed = Some(e),
-            },
-        }
-        // Both gave up: the AWDL peers' error says more about why a phone
-        // wasn't found.
-        if mdns_done {
-            if let Some(e) = peers_failed {
-                return Err(e);
-            }
-        }
-    }
-}
-
-/// Try each AWDL peer until the selected phone responds or the deadline expires.
-async fn find_peer(
-    iface: &Interface,
-    sender: &Sender,
-    lease: &Lease,
-    to: &str,
-    deadline: tokio::time::Instant,
-) -> io::Result<Listed> {
-    let mut others = BTreeSet::new();
-    let mut tried = std::collections::HashSet::new();
-    let mut answered = std::collections::HashSet::new();
-    while tokio::time::Instant::now() < deadline {
-        for mac in lease.peers().await {
-            if answered.contains(&mac) {
-                continue;
-            }
-            if tried.insert(mac) {
-                eprintln!("trying AWDL peer {mac}");
-            }
-            let addr = SocketAddrV6::new(mac.link_local(), AIRDROP_PORT, 0, iface.index);
-            if *addr.ip() == iface.address {
-                continue;
-            }
-            // A peer that refuses fails at once; one that's silent mustn't
-            // hold up the others for long.
-            let wait = deadline
-                .saturating_duration_since(tokio::time::Instant::now())
-                .min(Duration::from_secs(3));
-            let Ok(Ok(Some(receiver))) = tokio::time::timeout(wait, sender.discover(addr)).await
-            else {
-                continue;
-            };
-            answered.insert(mac);
-            if same_name(to, &receiver.computer_name) {
-                return Ok(Listed {
-                    name: receiver.computer_name,
-                    addr,
-                    flags: RECEIVER_FLAGS | SUPPORTS_DVZIP,
-                });
-            }
-            say_other(&mut others, to, &receiver.computer_name);
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        no_peer(to, &others),
-    ))
-}
-
 /// Whether `to` is this name, with a straight and a curly apostrophe alike:
 /// an iPhone's name can have either, and whoever types it may use the other.
-pub(super) fn same_name(to: &str, name: &str) -> bool {
+fn same_name(to: &str, name: &str) -> bool {
     let plain = |c| if matches!(c, '‘' | '’') { '\'' } else { c };
     to.chars().map(plain).eq(name.chars().map(plain))
-}
-
-/// Says, once for each name, that a receiver answered as someone other than
-/// `to`. A name that's nearly right looks the same as a phone that's asleep.
-fn say_other(others: &mut BTreeSet<String>, to: &str, name: &str) {
-    if others.insert(name.to_string()) {
-        eprintln!("{name:?} answered, not {to:?}");
-    }
-}
-
-fn no_peer(to: &str, others: &BTreeSet<String>) -> String {
-    if others.is_empty() {
-        "no AWDL peer answered /Discover; is the receiver unlocked, with AirDrop on?".into()
-    } else {
-        let names: Vec<String> = others.iter().map(|n| format!("{n:?}")).collect();
-        format!("no AWDL peer answered as {to:?}; {} did", names.join(", "))
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -180,52 +77,128 @@ pub(in crate::daemon) struct Listed {
     pub flags: u32,
 }
 
-async fn browse_receiver(
-    iface: &Interface,
-    sender: &Sender,
-    to: &str,
-    limit: Duration,
-) -> io::Result<Listed> {
-    let mut browse = Mdns::new(iface.index).browse().await?;
-    let deadline = tokio::time::Instant::now() + limit;
-    let mut others = BTreeSet::new();
-    loop {
-        let event = tokio::select! {
-            event = browse.events.recv() => event,
-            () = tokio::time::sleep_until(deadline) => return Err(io::Error::new(io::ErrorKind::TimedOut, "no such receiver found")),
-        };
-        let Some(BrowseEvent::Found(found)) = event else {
-            continue;
-        };
-        let addr = SocketAddrV6::new(found.addr, found.port, 0, iface.index);
-        if *addr.ip() == iface.address {
-            continue;
-        }
-        match sender.discover(addr).await {
-            Ok(Some(receiver)) if same_name(to, &receiver.computer_name) => {
-                return Ok(Listed {
-                    name: receiver.computer_name,
-                    addr,
-                    flags: found.flags,
-                })
-            }
-            Ok(Some(receiver)) => say_other(&mut others, to, &receiver.computer_name),
-            Ok(None) => eprintln!("{} doesn't list us", found.instance),
-            Err(e) => eprintln!("{}: /Discover failed: {e}", found.instance),
-        }
-    }
+pub(super) fn matches_device(names: &[String], receiver: &str) -> bool {
+    names.iter().any(|name| {
+        same_name(name, receiver)
+            || name
+                .strip_suffix(" BLE")
+                .is_some_and(|name| same_name(name, receiver))
+    })
 }
 
-/// List services advertising AirDrop, and verify support with /Discover.
+const BROWSE_LIMIT: usize = 12;
+
+/// Combine mDNS with direct discovery, keeping mDNS transfer flags when both succeed.
 pub(in crate::daemon) async fn list_receivers(
     iface: &Interface,
     sender: &Sender,
+    interface: &str,
+    names: &[String],
+) -> io::Result<Vec<Listed>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let direct = async {
+        let Ok(Ok(lease)) = tokio::time::timeout_at(deadline, Lease::find(interface)).await else {
+            return BTreeMap::new();
+        };
+        probe_receivers(iface, sender, &lease, names, deadline).await
+    };
+    let (mdns, mut receivers) =
+        tokio::join!(browse_receivers(iface, sender, names, deadline), direct);
+    match mdns {
+        Ok(peers) => receivers.extend(peers.into_iter().map(|peer| (peer.addr, peer))),
+        Err(error) if receivers.is_empty() => return Err(error),
+        Err(_) => {}
+    }
+    if receivers.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "The selected device did not answer AirDrop discovery under its Bluetooth name",
+        ));
+    }
+    let mut receivers: Vec<_> = receivers.into_values().collect();
+    receivers.sort_by(|a, b| (&a.name, a.addr).cmp(&(&b.name, b.addr)));
+    receivers.truncate(BROWSE_LIMIT);
+    Ok(receivers)
+}
+
+async fn probe_receivers(
+    iface: &Interface,
+    sender: &Sender,
+    lease: &Lease,
+    names: &[String],
+    deadline: tokio::time::Instant,
+) -> BTreeMap<SocketAddrV6, Listed> {
+    let mut receivers = BTreeMap::new();
+    while receivers.len() < BROWSE_LIMIT && tokio::time::Instant::now() < deadline {
+        let Ok(peers) = tokio::time::timeout_at(deadline, lease.peers()).await else {
+            break;
+        };
+        let targets = peers
+            .into_iter()
+            .map(|mac| mac.link_local())
+            .filter(|ip| *ip != iface.address)
+            .flat_map(|ip| {
+                [APPLET_PORT, AIRDROP_PORT].map(|port| SocketAddrV6::new(ip, port, 0, iface.index))
+            })
+            .filter(|addr| !receivers.contains_key(addr))
+            .collect::<BTreeSet<_>>();
+        let mut probes = stream::iter(targets)
+            .map(|addr| async move {
+                verify_receiver(sender, addr, fallback_flags(addr.port()), deadline).await
+            })
+            .buffer_unordered(8);
+        while let Some(peer) = probes.next().await {
+            if let Some(peer) = peer.filter(|peer| matches_device(names, &peer.name)) {
+                receivers.insert(peer.addr, peer);
+                if receivers.len() == BROWSE_LIMIT {
+                    return receivers;
+                }
+            }
+        }
+        tokio::time::sleep_until(
+            deadline.min(tokio::time::Instant::now() + Duration::from_millis(500)),
+        )
+        .await;
+    }
+    receivers
+}
+
+fn fallback_flags(port: u16) -> u32 {
+    if port == APPLET_PORT {
+        RECEIVER_FLAGS
+    } else {
+        RECEIVER_FLAGS | SUPPORTS_DVZIP
+    }
+}
+
+async fn verify_receiver(
+    sender: &Sender,
+    addr: SocketAddrV6,
+    flags: u32,
+    deadline: tokio::time::Instant,
+) -> Option<Listed> {
+    let limit = deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
+    let peer = tokio::time::timeout_at(limit, sender.discover(addr))
+        .await
+        .ok()?
+        .ok()??;
+    Some(Listed {
+        name: peer.computer_name,
+        addr,
+        flags,
+    })
+}
+
+async fn browse_receivers(
+    iface: &Interface,
+    sender: &Sender,
+    names: &[String],
+    deadline: tokio::time::Instant,
 ) -> io::Result<Vec<Listed>> {
     let mut browse = Mdns::new(iface.index).browse().await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     let mut tried = BTreeSet::new();
     let mut receivers = Vec::new();
-    while receivers.len() < 12 {
+    while receivers.len() < BROWSE_LIMIT {
         let Ok(Some(event)) = tokio::time::timeout_at(deadline, browse.events.recv()).await else {
             break;
         };
@@ -236,28 +209,101 @@ pub(in crate::daemon) async fn list_receivers(
         if *addr.ip() == iface.address || !tried.insert(addr) {
             continue;
         }
-        let limit = deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
-        if let Ok(Ok(Some(peer))) = tokio::time::timeout_at(limit, sender.discover(addr)).await {
-            receivers.push(Listed {
-                name: peer.computer_name,
-                addr,
-                flags: found.flags,
-            });
+        if let Some(peer) = verify_receiver(sender, addr, found.flags, deadline)
+            .await
+            .filter(|peer| matches_device(names, &peer.name))
+        {
+            receivers.push(peer);
         }
     }
-    if receivers.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "No AirDrop receivers answered discovery",
-        ));
-    }
-    receivers.sort_by(|a, b| (&a.name, a.addr).cmp(&(&b.name, b.addr)));
     Ok(receivers)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_discovery_verifies_a_linux_receiver_without_mdns() {
+        use owly_airdrop::{
+            driver::{
+                receiver::{Options, Receiver},
+                tls::Identity,
+            },
+            proto::{receiver, sender},
+        };
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let identity = Identity::generate().unwrap();
+        let mut config = receiver::Config::new("Other Linux laptop");
+        config.model_name = "Linux".into();
+        let (receiver, _events) = Receiver::bind(
+            "[::1]:0".parse().unwrap(),
+            &identity,
+            Options::new(config, std::env::temp_dir()),
+        )
+        .await
+        .unwrap();
+        let address = receiver.local_addr().unwrap();
+        let task = tokio::spawn(receiver.run());
+        let sender = Sender::new(sender::Config::new("ThinkPad", "test")).unwrap();
+        let found = verify_receiver(
+            &sender,
+            address,
+            fallback_flags(APPLET_PORT),
+            tokio::time::Instant::now() + Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.name, "Other Linux laptop");
+        assert_eq!(found.addr, address);
+        assert_eq!(found.flags, RECEIVER_FLAGS);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_wrong_bluetooth_pin_rejects_the_transfer_connection() {
+        use owly_airdrop::{
+            driver::{
+                receiver::{Options, Receiver},
+                sender::Payload,
+                tls::{fingerprint, Identity},
+            },
+            proto::{receiver, sender},
+        };
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let identity = Identity::generate().unwrap();
+        let (receiver, _events) = Receiver::bind(
+            "[::1]:0".parse().unwrap(),
+            &identity,
+            Options::new(receiver::Config::new("Paired Linux"), std::env::temp_dir()),
+        )
+        .await
+        .unwrap();
+        let address = receiver.local_addr().unwrap();
+        let task = tokio::spawn(receiver.run());
+
+        let pin = fingerprint(&identity.cert);
+        let config = sender::Config::new("ThinkPad", "test");
+        let sender = Sender::new(config.clone()).unwrap().with_receiver_pin(pin);
+        assert!(sender.discover(address).await.unwrap().is_some());
+
+        let mut wrong_pin = pin;
+        wrong_pin[0] ^= 1;
+        let wrong = Sender::new(config).unwrap().with_receiver_pin(wrong_pin);
+        let error = wrong
+            .send(
+                address,
+                &Payload::Urls(vec!["https://example.com".into()]),
+                RECEIVER_FLAGS,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        task.abort();
+    }
 
     #[test]
     fn straight_and_curly_apostrophes_name_the_same_receiver() {
@@ -270,13 +316,10 @@ mod tests {
     }
 
     #[test]
-    fn the_error_says_who_answered() {
-        let silent = "no AWDL peer answered /Discover; is the receiver unlocked, with AirDrop on?";
-        assert_eq!(no_peer("Jane", &BTreeSet::new()), silent);
-        let others = BTreeSet::from(["Sam's Mac".to_string(), "Jane's iPhone".to_string()]);
-        assert_eq!(
-            no_peer("Jane", &others),
-            r#"no AWDL peer answered as "Jane"; "Jane's iPhone", "Sam's Mac" did"#
-        );
+    fn temporary_ble_name_matches_airdrop_name() {
+        let names = ["ThinkPad_P16s BLE".into()];
+        assert!(matches_device(&names, "ThinkPad_P16s"));
+        assert!(matches_device(&names, "ThinkPad_P16s BLE"));
+        assert!(!matches_device(&names, "ThinkPad_P16s 2"));
     }
 }

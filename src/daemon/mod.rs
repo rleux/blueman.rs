@@ -488,8 +488,10 @@ impl App {
                             .borrow()
                             .get(path)
                             .and_then(|object| object.get(DEVICE))
-                            .filter(|props| get::<bool>(props, "Connected"))
-                            .map(supports_airdrop)
+                            .filter(|props| {
+                                get::<bool>(props, "Paired") && get::<bool>(props, "Connected")
+                            })
+                            .map(|props| app.airdrop_peer_supported(path, props))
                     } else {
                         None
                     };
@@ -524,9 +526,11 @@ impl App {
                         if interface == DEVICE {
                             app.connections.observed(&app, path, &changed);
                             if scan_only {
-                                if air_capability
-                                    .is_some_and(|previous| previous != supports_airdrop(&changed))
-                                {
+                                if air_capability.is_some_and(|previous| {
+                                    app.properties(path, DEVICE).is_some_and(|props| {
+                                        previous != app.airdrop_peer_supported(path, &props)
+                                    })
+                                }) {
                                     app.refresh();
                                 }
                                 return;

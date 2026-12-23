@@ -5,7 +5,8 @@
 //! clients with or without a certificate (TLS-3). The sender checks no
 //! hostname or chain and presents no certificate (TLS-2, TLS-3). Handshake
 //! signatures are still verified, so a peer has to hold the key for the
-//! certificate it shows.
+//! certificate it shows. A sender can additionally pin the receiver certificate
+//! when the app has verified it over a separate authenticated channel.
 //!
 //! The crypto is rustls's process-wide default provider, which the
 //! application installs, for example with
@@ -29,6 +30,13 @@ use rustls::{
 };
 
 pub use rustls;
+
+pub type CertificateFingerprint = [u8; 32];
+
+pub fn fingerprint(certificate: &CertificateDer<'_>) -> CertificateFingerprint {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(certificate.as_ref()).into()
+}
 
 /// A certificate and its key.
 #[derive(Debug)]
