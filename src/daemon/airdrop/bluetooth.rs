@@ -210,6 +210,12 @@ fn binding(packet: &[u8; SIZE], scope: u32) -> io::Result<Binding> {
     })
 }
 
+pub(super) fn trusted_bond(device: &Properties) -> bool {
+    get::<bool>(device, "Trusted")
+        && !get::<bool>(device, "Blocked")
+        && get::<bool>(device, "Bonded")
+}
+
 pub(super) fn trusted_classic(device: &Properties, bearer: Option<&Properties>) -> bool {
     // Older BlueZ has no per-bearer objects. The companion socket independently
     // verifies Classic transport and authenticated encryption before waking.
@@ -227,23 +233,17 @@ impl App {
             && self.airdrop.daemon_available.get()
             && !owner.is_empty()
         {
-            self.airdrop_adapter().filter(|adapter| {
-                self.objects.borrow().iter().any(|(path, object)| {
-                    object.get(DEVICE).is_some_and(|props| {
-                        props
-                            .get("Adapter")
-                            .and_then(|v| v.get::<glib::variant::ObjectPath>())
-                            .is_some_and(|connected_adapter| connected_adapter.as_str() == adapter)
-                            && self.trusted_airdrop_classic(path, props)
-                    })
-                })
-            })
+            // The listener must be ready even when BlueZ has not yet published
+            // the connected device. Authenticate each request before waking AWDL.
+            self.airdrop_adapter()
         } else {
             None
         };
         let mut listener = self.airdrop.companion.borrow_mut();
         if listener.as_ref().is_some_and(|listener| {
-            listener.owner == owner && wanted.as_ref() == Some(&listener.adapter)
+            listener.owner == owner
+                && wanted.as_ref() == Some(&listener.adapter)
+                && !listener.finished.get()
         }) {
             return;
         }
@@ -282,15 +282,19 @@ impl Listener {
                             return glib::ControlFlow::Break;
                         }
                         if let Ok((socket, peer)) = accept(&fd) {
-                            if check_security(&socket).is_ok() {
-                                with_app(|app| {
+                            match check_security(&socket) {
+                                Ok(()) => with_app(|app| {
                                     if *app.bluez_owner.borrow() == owner {
                                         app.wake_airdrop_companion(
+                                            adapter.clone(),
                                             peer.device_path(&adapter),
                                             socket,
                                         );
                                     }
-                                });
+                                }),
+                                Err(error) => {
+                                    eprintln!("AirDrop: Bluetooth wake rejected: {error}")
+                                }
                             }
                         }
                         glib::ControlFlow::Continue
@@ -365,13 +369,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_bluez_bonds_can_listen_without_a_bearer_object() {
+    fn legacy_bluez_can_authorize_a_bond_without_a_bearer_object() {
         let mut device = Properties::from([
             ("Trusted".into(), true.to_variant()),
             ("Bonded".into(), true.to_variant()),
             ("Connected".into(), true.to_variant()),
         ]);
         assert!(trusted_classic(&device, None));
+        assert!(trusted_bond(&device));
         let classic = Properties::from([
             ("Bonded".into(), true.to_variant()),
             ("Connected".into(), false.to_variant()),
@@ -379,6 +384,7 @@ mod tests {
         assert!(!trusted_classic(&device, Some(&classic)));
         device.insert("Trusted".into(), false.to_variant());
         assert!(!trusted_classic(&device, None));
+        assert!(!trusted_bond(&device));
     }
 
     #[test]

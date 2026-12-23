@@ -98,14 +98,10 @@ impl App {
                 }
                 peer.rsplit_once('/')?.0.to_owned()
             }
-            Start::Send(peer) | Start::Companion(peer) => {
+            Start::Companion(adapter) => adapter.to_owned(),
+            Start::Send(peer) => {
                 let props = self.properties(peer, DEVICE)?;
-                let eligible = if matches!(start, Start::Send(_)) {
-                    self.airdrop_peer_supported(peer, &props)
-                } else {
-                    self.trusted_airdrop_classic(peer, &props)
-                };
-                if !eligible {
+                if !self.airdrop_peer_supported(peer, &props) {
                     return None;
                 }
                 props
@@ -289,12 +285,13 @@ impl App {
 
     pub(super) fn wake_airdrop_companion(
         self: &Rc<Self>,
+        adapter: String,
         peer: String,
         socket: std::os::fd::OwnedFd,
     ) {
         if !self.enabled("AirDrop")
             || self
-                .airdrop_setup_adapter(Start::Companion(&peer))
+                .airdrop_setup_adapter(Start::Companion(&adapter))
                 .is_none()
             || self.airdrop.companion_waking.replace(true)
         {
@@ -303,27 +300,71 @@ impl App {
         let app = self.clone();
         let owner = self.bluez_owner.borrow().clone();
         spawn(async move {
-            let start = Start::Companion(&peer);
-            eprintln!("AirDrop: starting from a trusted Bluetooth request");
-            let result = app.ensure_airdrop(start).await;
-            app.airdrop.companion_waking.set(false);
-            if result.is_ok()
-                && *app.bluez_owner.borrow() == owner
-                && app.airdrop_setup_adapter(start).is_some()
-            {
+            let result: Result<()> = async {
+                app.authorize_airdrop_companion(&owner, &adapter, &peer)
+                    .await?;
+                let start = Start::Companion(&adapter);
+                eprintln!("AirDrop: starting from a trusted Bluetooth request");
+                app.ensure_airdrop(start).await?;
+                app.authorize_airdrop_companion(&owner, &adapter, &peer)
+                    .await?;
                 let endpoint = app
                     .airdrop
                     .session
                     .borrow()
                     .as_ref()
                     .filter(|s| !s.stopping.get())
-                    .and_then(|s| s.endpoint.get());
-                if let Some(endpoint) = endpoint {
-                    bluetooth::reply(socket, endpoint)?;
-                }
+                    .and_then(|s| s.endpoint.get())
+                    .ok_or("AirDrop session ended before replying to the Bluetooth peer")?;
+                Ok(bluetooth::reply(socket, endpoint)?)
+            }
+            .await;
+            app.airdrop.companion_waking.set(false);
+            if let Err(error) = result {
+                eprintln!("AirDrop: Bluetooth wake failed: {error}");
             }
             Ok(())
         });
+    }
+
+    async fn authorize_airdrop_companion(
+        &self,
+        owner: &str,
+        adapter: &str,
+        peer: &str,
+    ) -> Result<()> {
+        // The socket has already verified authenticated Classic encryption.
+        // Query BlueZ directly instead of depending on cached bearer properties.
+        let parameters = (DEVICE,).to_variant();
+        let properties = self
+            .system
+            .call_future(
+                Some(owner),
+                peer,
+                "org.freedesktop.DBus.Properties",
+                "GetAll",
+                Some(&parameters),
+                None,
+                gio::DBusCallFlags::NONE,
+                2000,
+            )
+            .await?
+            .get::<(Properties,)>()
+            .ok_or("Invalid BlueZ device properties")?
+            .0;
+        if *self.bluez_owner.borrow() != owner
+            || !self.enabled("AirDrop")
+            || !bluetooth::trusted_bond(&properties)
+            || properties
+                .get("Adapter")
+                .and_then(|v| v.get::<glib::variant::ObjectPath>())
+                .is_none_or(|path| path.as_str() != adapter)
+        {
+            return Err(
+                "The Bluetooth requester is not a trusted bonded device on this adapter".into(),
+            );
+        }
+        Ok(())
     }
 
     fn schedule_radio_stop(self: &Rc<Self>, seconds: u32) {

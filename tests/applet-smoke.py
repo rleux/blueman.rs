@@ -1063,7 +1063,12 @@ def worker():
                 wait(lambda: 'service-stop' in radio_calls, 'radio service did not stop after three minutes', timeout=190)
             process.terminate(); process.wait(timeout=10)
             _, stderr = process.communicate()
-            assert all(line.startswith(("AWDL link is up", "Releasing the AWDL radio", "AirDrop: Bluetooth receive trigger active")) for line in stderr.splitlines()), stderr
+            assert any(line.startswith("AirDrop: Bluetooth companion ") for line in stderr.splitlines()), \
+                'companion listener depended on cached trusted devices'
+            assert all(line.startswith((
+                "AWDL link is up", "Releasing the AWDL radio", "AirDrop: Bluetooth receive trigger active",
+                "AirDrop: Bluetooth companion listening", "AirDrop: Bluetooth companion listener unavailable",
+            )) for line in stderr.splitlines()), stderr
             process = None
             print('AirDrop PASS: applet-owned worker, radio lease release on receiver startup failure')
             return
