@@ -207,7 +207,7 @@ impl Desktop {
         Ok(())
     }
 
-    fn button(&self, button: u8, down: bool) -> Result<()> {
+    fn queue_button(&self, button: u8, down: bool) -> Result<()> {
         let event = if down {
             xproto::BUTTON_PRESS_EVENT
         } else {
@@ -215,6 +215,11 @@ impl Desktop {
         };
         self.conn
             .xtest_fake_input(event, button, CURRENT_TIME, self.root, 0, 0, 0)?;
+        Ok(())
+    }
+
+    fn button(&self, button: u8, down: bool) -> Result<()> {
+        self.queue_button(button, down)?;
         self.conn.flush()?;
         let bit = 1 << button;
         let held = self.injected_buttons.get();
@@ -404,6 +409,18 @@ impl RemotePointer {
         }
         Ok(())
     }
+
+    pub fn scroll(&self, horizontal: i16, vertical: i16) -> Result<()> {
+        for (steps, negative, positive) in [(vertical, 4, 5), (horizontal, 6, 7)] {
+            let button = if steps < 0 { negative } else { positive };
+            for _ in 0..steps.unsigned_abs() {
+                self.desktop.queue_button(button, true)?;
+                self.desktop.queue_button(button, false)?;
+            }
+        }
+        self.desktop.conn.flush()?;
+        Ok(())
+    }
 }
 
 impl Drop for RemotePointer {
@@ -569,6 +586,8 @@ mod tests {
 
         let mut pointer = RemotePointer::enter(desktop.clone(), Side::Left, 32768).unwrap();
         assert_eq!(desktop.pointer().unwrap().0, 0);
+        pointer.scroll(-2, 4).unwrap();
+        assert!(!desktop.pointer().unwrap().2);
         pointer.button(1, true).unwrap();
         assert!(desktop.pointer().unwrap().2);
         assert!(pointer.motion(-10, 0).unwrap().is_none());

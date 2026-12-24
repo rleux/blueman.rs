@@ -1,5 +1,8 @@
 //! Keep state transitions ordered and collapse movement while the peer is busy.
-use super::{wire::Packet, Duration, Instant};
+use super::{
+    wire::{Packet, MAX_SCROLL_STEPS},
+    Duration, Instant,
+};
 use std::collections::VecDeque;
 
 const MAX_PENDING: usize = 24;
@@ -23,8 +26,28 @@ impl Pending {
                 return true;
             }
         }
+        if let Packet::Scroll(horizontal, vertical) = packet {
+            if let Some((Packet::Scroll(x, y), _)) = self.events.back_mut() {
+                *x = x
+                    .saturating_add(horizontal)
+                    .clamp(-MAX_SCROLL_STEPS, MAX_SCROLL_STEPS);
+                *y = y
+                    .saturating_add(vertical)
+                    .clamp(-MAX_SCROLL_STEPS, MAX_SCROLL_STEPS);
+                return true;
+            }
+        }
         if self.events.len() >= MAX_PENDING {
-            return false;
+            // Mouse movement and wheel bursts can overrun a slow link.
+            // Drop old deltas before sacrificing a click transition.
+            let Some(index) = self
+                .events
+                .iter()
+                .position(|(packet, _)| matches!(packet, Packet::Motion(..) | Packet::Scroll(..)))
+            else {
+                return false;
+            };
+            self.events.remove(index);
         }
         self.events.push_back((packet, now));
         true
@@ -32,6 +55,9 @@ impl Pending {
 
     pub fn pop(&mut self, now: Instant) -> Option<Packet> {
         while let Some((packet, queued)) = self.events.pop_front() {
+            if packet == Packet::Scroll(0, 0) {
+                continue;
+            }
             if !matches!(packet, Packet::Motion(..)) || now.duration_since(queued) < MAX_MOTION_AGE
             {
                 return Some(packet);
@@ -80,5 +106,40 @@ mod tests {
         assert_eq!(pending.pop(later), Some(Packet::Button(1, true)));
         assert_eq!(pending.pop(later), Some(Packet::Motion(5, 0)));
         assert_eq!(pending.pop(later), None);
+    }
+
+    #[test]
+    fn continuous_scrolling_stays_bounded_without_cancelling_sharing() {
+        let now = Instant::now();
+        let mut pending = Pending::default();
+        for _ in 0..1000 {
+            assert!(pending.push(Packet::Scroll(0, 1), now));
+        }
+        assert!(pending.push(Packet::Button(1, true), now));
+        assert!(pending.push(Packet::Scroll(-2, 0), now));
+        assert!(pending.push(Packet::Scroll(-3, 0), now));
+        assert!(pending.push(Packet::Button(1, false), now));
+        assert_eq!(pending.pop(now), Some(Packet::Scroll(0, MAX_SCROLL_STEPS)));
+        assert_eq!(pending.pop(now), Some(Packet::Button(1, true)));
+        assert_eq!(pending.pop(now), Some(Packet::Scroll(-5, 0)));
+        assert_eq!(pending.pop(now), Some(Packet::Button(1, false)));
+        assert_eq!(pending.pop(now), None);
+    }
+
+    #[test]
+    fn motion_and_wheel_overrun_preserves_button_transitions() {
+        let now = Instant::now();
+        let mut pending = Pending::default();
+        assert!(pending.push(Packet::Button(1, true), now));
+        for _ in 0..1000 {
+            assert!(pending.push(Packet::Motion(1, 0), now));
+            assert!(pending.push(Packet::Scroll(0, 1), now));
+        }
+        assert!(pending.push(Packet::Button(1, false), now));
+        assert_eq!(pending.pop(now), Some(Packet::Button(1, true)));
+        assert_eq!(
+            std::iter::from_fn(|| pending.pop(now)).last(),
+            Some(Packet::Button(1, false))
+        );
     }
 }

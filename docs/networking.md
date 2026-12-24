@@ -99,10 +99,10 @@ Crossing preserves the vertical position as a fraction of the display height.
 Use **Disable share** to turn mouse sharing off. It is selected by default,
 and any change lasts for the current applet session.
 
-The applet combines pending mouse movement and drops movement that has waited
-too long to be useful. It waits for the receiver to apply each event before
-sending the next. Both hosts need an applet with the same mouse protocol
-version.
+The applet combines pending mouse movement and wheel ticks, and drops movement
+that has waited too long to be useful. It waits for the receiver to apply each
+event before sending the next. Both hosts need an applet with the same mouse
+protocol version.
 
 ## AirDrop mode
 

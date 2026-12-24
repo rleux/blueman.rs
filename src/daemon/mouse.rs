@@ -381,10 +381,16 @@ impl App {
                 }
                 Event::XinputButtonPress(event) | Event::XinputButtonRelease(event) => {
                     if let Some(session) = session.filter(|_| (1..=9).contains(&event.detail)) {
-                        session.send_event(Packet::Button(
-                            event.detail as u8,
-                            event.event_type == x11rb::protocol::xinput::BUTTON_PRESS_EVENT,
-                        ));
+                        let down = event.event_type == x11rb::protocol::xinput::BUTTON_PRESS_EVENT;
+                        let packet = match (event.detail, down) {
+                            (4, true) => Packet::Scroll(0, -1),
+                            (5, true) => Packet::Scroll(0, 1),
+                            (6, true) => Packet::Scroll(-1, 0),
+                            (7, true) => Packet::Scroll(1, 0),
+                            (4..=7, false) => continue,
+                            (button, down) => Packet::Button(button as u8, down),
+                        };
+                        session.send_event(packet);
                     }
                 }
                 Event::ConfigureNotify(_) => self.cancel_mouse_session(),
@@ -610,6 +616,7 @@ impl App {
                     }
                 }
                 Packet::Button(button, down) => pointer.button(button, down)?,
+                Packet::Scroll(horizontal, vertical) => pointer.scroll(horizontal, vertical)?,
                 Packet::Heartbeat => (),
                 _ => return Err("Unexpected packet from the mouse sender".into()),
             }
@@ -624,7 +631,7 @@ mod tests {
     use std::{io, os::fd::FromRawFd};
 
     #[test]
-    fn slow_receiver_gets_one_event_at_a_time_and_coalesced_motion() {
+    fn slow_receiver_gets_one_event_at_a_time_with_batched_motion_and_wheel_input() {
         let mut fds = [-1; 2];
         assert_eq!(
             unsafe {
@@ -662,6 +669,10 @@ mod tests {
                         session.send_event(Packet::Motion(2, 1));
                     }
                     session.send_event(Packet::Button(1, true));
+                    for _ in 0..50 {
+                        session.send_event(Packet::Scroll(0, -1));
+                    }
+                    session.send_event(Packet::Button(1, false));
                     glib::timeout_future(Duration::from_millis(15)).await;
                     let mut byte = [0_u8];
                     assert_eq!(
@@ -685,6 +696,16 @@ mod tests {
                     assert_eq!(
                         wire::receive(&receiver).await.unwrap(),
                         Packet::Button(1, true)
+                    );
+                    wire::send(&receiver, Packet::Ack).await.unwrap();
+                    assert_eq!(
+                        wire::receive(&receiver).await.unwrap(),
+                        Packet::Scroll(0, -50)
+                    );
+                    wire::send(&receiver, Packet::Ack).await.unwrap();
+                    assert_eq!(
+                        wire::receive(&receiver).await.unwrap(),
+                        Packet::Button(1, false)
                     );
                     wire::send(&receiver, Packet::Return(25)).await.unwrap();
                 },
