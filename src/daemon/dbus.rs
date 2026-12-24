@@ -399,8 +399,19 @@ impl App {
                     .is_some_and(|adapter| get::<bool>(&adapter, "Powered"));
                 device.children.push(send);
             }
-            device.children.extend(clipboard);
-            device.children.extend(mouse);
+            let has_sharing = !clipboard.is_empty() || !mouse.is_empty();
+            for sharing in [clipboard, mouse] {
+                if sharing.is_empty() {
+                    continue;
+                }
+                if device.children.last().is_some_and(|row| row.text.is_some()) {
+                    device.children.push(Row::separator(0));
+                }
+                device.children.extend(sharing);
+            }
+            if has_sharing && (auto_connect || lock_session || disconnect) {
+                device.children.push(Row::separator(0));
+            }
             if auto_connect {
                 let enabled = self.connections.autoconnect_enabled(self, props);
                 let mut auto = Row::new(

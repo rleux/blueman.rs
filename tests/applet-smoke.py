@@ -1869,7 +1869,8 @@ def worker():
             def mouse_rows():
                 row = device("File phone")
                 return {child["text"]: child for child in row["submenu"]
-                        if child.get("text", "").startswith("Share mouse")} if row else {}
+                        if child.get("text", "").startswith("Share mouse") or
+                        child.get("text") == "Disable share"} if row else {}
             def captured(expected):
                 if not sender_args.exists():
                     return False
@@ -1913,18 +1914,27 @@ def worker():
             wait(lambda: not clipboard_rows(), "peer without the clipboard service kept clipboard actions")
             assert not mouse_rows(), "peer without the mouse sharing UUID showed mouse actions"
             prop_set(None, None, SECOND_PHONE, "org.bluez.Device1", "UUIDs", v("as", [opp_uuid, MOUSE_UUID]))
-            wait(lambda: len(mouse_rows()) == 2, "advertising a mouse service did not show both sides")
+            wait(lambda: len(mouse_rows()) == 3, "advertising a mouse service did not show all three options")
             assert not clipboard_rows(), "mouse advertisement also enabled clipboard sharing"
-            left, right = "Share mouse (left)", "Share mouse (right)"
-            assert all(row["toggle_type"] == "radio" and not row["toggle_state"]
-                       for row in mouse_rows().values())
+            disabled, left, right = "Disable share", "Share mouse (left)", "Share mouse (right)"
+            assert all(row["toggle_type"] == "radio" for row in mouse_rows().values())
+            assert [label for label, row in mouse_rows().items() if row["toggle_state"]] == [disabled]
+            prop_set(None, None, SECOND_PHONE, "org.bluez.Device1", "UUIDs",
+                     v("as", [opp_uuid, CLIPBOARD_UUID, MOUSE_UUID]))
+            wait(lambda: bool(clipboard_rows()), "combined capability did not show clipboard rows")
+            assert [child.get("text") for child in device("File phone")["submenu"]] == [
+                send_label, None, "Share clipboard", "Auto share clipboard", None,
+                disabled, left, right, None, "Disconnect"]
             activate("File phone", left)
             wait(lambda: mouse_rows()[left]["toggle_state"], "left side did not activate")
             activate("File phone", right)
-            wait(lambda: mouse_rows()[right]["toggle_state"] and not mouse_rows()[left]["toggle_state"],
+            wait(lambda: [label for label, row in mouse_rows().items() if row["toggle_state"]] == [right],
                  "mouse directions were not mutually exclusive")
             activate("File phone", right)
-            wait(lambda: not mouse_rows()[right]["toggle_state"], "selecting the active side did not disable sharing")
+            assert mouse_rows()[right]["toggle_state"], "reselecting the active side disabled sharing"
+            activate("File phone", disabled)
+            wait(lambda: [label for label, row in mouse_rows().items() if row["toggle_state"]] == [disabled],
+                 "Disable share did not turn off both sides")
             prop_set(None, None, SECOND_PHONE, "org.bluez.Device1", "Trusted", v("b", False))
             wait(lambda: not mouse_rows(), "untrusted peer kept the mouse sharing actions")
             prop_set(None, None, SECOND_ADAPTER, "org.bluez.Adapter1", "Powered", v("b", False))

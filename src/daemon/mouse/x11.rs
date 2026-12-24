@@ -5,7 +5,9 @@ use x11rb::{
     protocol::{
         xfixes::ConnectionExt as _,
         xinput::{self, ConnectionExt as _},
-        xproto::{self, ConnectionExt as _, EventMask, GrabMode, GrabStatus, KeyButMask, ModMask},
+        xproto::{
+            self, Allow, ConnectionExt as _, EventMask, GrabMode, GrabStatus, KeyButMask, ModMask,
+        },
         xtest::ConnectionExt as _,
         Event,
     },
@@ -17,6 +19,8 @@ pub(super) struct Desktop {
     conn: RustConnection,
     root: u32,
     escape: u8,
+    left_super: u8,
+    escape_modifiers: Vec<ModMask>,
     injected_buttons: Cell<u16>,
     geometry: Cell<Geometry>,
 }
@@ -78,16 +82,55 @@ impl Desktop {
         let keymap = conn
             .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)?
             .reply()?;
-        let escape = keymap
+        let keys = keymap
             .keysyms
-            .chunks_exact(usize::from(keymap.keysyms_per_keycode).max(1))
+            .chunks_exact(usize::from(keymap.keysyms_per_keycode).max(1));
+        let escape = keys
+            .clone()
             .position(|row| row.contains(&0xff1b))
             .map(|index| setup.min_keycode + index as u8)
             .ok_or("X11 Escape key is unavailable")?;
+        let left_super = keys
+            .clone()
+            .position(|row| row.contains(&0xffeb))
+            .map(|index| setup.min_keycode + index as u8)
+            .ok_or("X11 Left Win key is unavailable")?;
+        let lock_keys: BTreeSet<_> = keys
+            .enumerate()
+            .filter(|(_, row)| {
+                row.iter()
+                    .any(|key| matches!(key, 0xffe5 | 0xff7f | 0xff14))
+            })
+            .map(|(index, _)| setup.min_keycode + index as u8)
+            .collect();
+        let mapping = conn.get_modifier_mapping()?.reply()?.keycodes;
+        let group_size = mapping.len() / 8;
+        if group_size == 0 {
+            return Err("X11 modifier mapping is unavailable".into());
+        }
+        let groups = mapping.chunks_exact(group_size);
+        let super_modifier = groups
+            .clone()
+            .position(|group| group.contains(&left_super))
+            .ok_or("X11 Left Win key has no modifier mapping")?;
+        let mut escape_modifiers = vec![1_u16 << super_modifier];
+        for (index, group) in groups.enumerate() {
+            if group.iter().any(|code| *code != 0)
+                && group
+                    .iter()
+                    .all(|code| *code == 0 || lock_keys.contains(code))
+            {
+                let bit = 1 << index;
+                let with_lock: Vec<_> = escape_modifiers.iter().map(|mask| mask | bit).collect();
+                escape_modifiers.extend(with_lock);
+            }
+        }
         Ok(Self {
             conn,
             root,
             escape,
+            left_super,
+            escape_modifiers: escape_modifiers.into_iter().map(ModMask::from).collect(),
             injected_buttons: Cell::new(0),
             geometry: Cell::new(geometry),
         })
@@ -125,8 +168,23 @@ impl Desktop {
         Ok(event)
     }
 
-    pub fn is_escape(&self, key: u8) -> bool {
-        key == self.escape
+    pub fn return_shortcut(&self, event: &xproto::KeyPressEvent) -> Result<bool> {
+        if event.detail != self.escape {
+            return Ok(false);
+        }
+        // X11 may map both Win keys to the same modifier. Replay the event
+        // unless the physical Left Win key is down.
+        let keys = self.conn.query_keymap()?.reply()?.keys;
+        let left_down =
+            keys[usize::from(self.left_super / 8)] & (1_u8 << (self.left_super % 8)) != 0;
+        let action = if left_down {
+            Allow::ASYNC_KEYBOARD
+        } else {
+            Allow::REPLAY_KEYBOARD
+        };
+        self.conn.allow_events(action, event.time)?;
+        self.conn.flush()?;
+        Ok(left_down)
     }
 
     pub fn geometry(&self) -> Geometry {
@@ -175,7 +233,7 @@ impl Desktop {
     }
 
     pub fn capture(self: &Rc<Self>) -> Result<Capture> {
-        let escape = Escape::new(self.clone())?;
+        let shortcut = ReturnShortcut::new(self.clone())?;
         let (x, y, _) = self.pointer()?;
         let pointer = self
             .conn
@@ -203,7 +261,7 @@ impl Desktop {
         }
         let capture = Capture {
             desktop: self.clone(),
-            _escape: escape,
+            _shortcut: shortcut,
             pointer,
             restore: (x, y),
         };
@@ -226,38 +284,56 @@ pub(super) fn motion(event: &xinput::RawMotionEvent) -> (f64, f64) {
     (axis(0), axis(1))
 }
 
-struct Escape(Rc<Desktop>);
+struct ReturnShortcut {
+    desktop: Rc<Desktop>,
+    grabbed: Vec<ModMask>,
+}
 
-impl Escape {
+impl ReturnShortcut {
     fn new(desktop: Rc<Desktop>) -> Result<Self> {
-        desktop
-            .conn
-            .grab_key(
-                false,
-                desktop.root,
-                ModMask::ANY,
-                desktop.escape,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-            )?
-            .check()?;
-        Ok(Self(desktop))
+        let mut shortcut = Self {
+            desktop,
+            grabbed: Vec::new(),
+        };
+        let desktop = &shortcut.desktop;
+        // A synchronous keyboard grab lets us distinguish the left modifier
+        // and replay Escape if the right modifier triggered this grab.
+        for &modifiers in &desktop.escape_modifiers {
+            desktop
+                .conn
+                .grab_key(
+                    false,
+                    desktop.root,
+                    modifiers,
+                    desktop.escape,
+                    GrabMode::ASYNC,
+                    GrabMode::SYNC,
+                )?
+                .check()?;
+            shortcut.grabbed.push(modifiers);
+        }
+        Ok(shortcut)
     }
 }
 
-impl Drop for Escape {
+impl Drop for ReturnShortcut {
     fn drop(&mut self) {
-        let desktop = &self.0;
+        let desktop = &self.desktop;
         let _ = desktop
             .conn
-            .ungrab_key(desktop.escape, desktop.root, ModMask::ANY);
+            .allow_events(Allow::ASYNC_KEYBOARD, CURRENT_TIME);
+        for &modifiers in &self.grabbed {
+            let _ = desktop
+                .conn
+                .ungrab_key(desktop.escape, desktop.root, modifiers);
+        }
         let _ = desktop.conn.flush();
     }
 }
 
 pub(super) struct Capture {
     desktop: Rc<Desktop>,
-    _escape: Escape,
+    _shortcut: ReturnShortcut,
     pointer: u16,
     restore: (i16, i16),
 }
@@ -275,7 +351,7 @@ impl Drop for Capture {
 
 pub(super) struct RemotePointer {
     desktop: Rc<Desktop>,
-    _escape: Escape,
+    _shortcut: ReturnShortcut,
     geometry: Geometry,
     side: Side,
     x: i16,
@@ -288,11 +364,11 @@ impl RemotePointer {
         let geometry = desktop.geometry();
         let x = geometry.edge(side);
         let y = geometry.position_y(position);
-        let escape = Escape::new(desktop.clone())?;
+        let shortcut = ReturnShortcut::new(desktop.clone())?;
         desktop.place(x, y)?;
         Ok(Self {
             desktop,
-            _escape: escape,
+            _shortcut: shortcut,
             geometry,
             side,
             x,
@@ -342,6 +418,83 @@ impl Drop for RemotePointer {
 mod tests {
     use super::*;
 
+    fn wait_for_key(desktop: &Desktop, key: u8) -> xproto::KeyPressEvent {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match desktop.next_event().unwrap() {
+                Some(Event::KeyPress(event)) if event.detail == key => return event,
+                None => std::thread::sleep(Duration::from_millis(5)),
+                _ => {}
+            }
+        }
+        panic!("X11 key {key} did not arrive");
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn return_shortcut_only_consumes_left_win_escape() {
+        let desktop = Rc::new(Desktop::open().unwrap());
+        let client = Desktop::open().unwrap();
+        let setup = client.conn.setup();
+        let keymap = client
+            .conn
+            .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let right_super = keymap
+            .keysyms
+            .chunks_exact(usize::from(keymap.keysyms_per_keycode))
+            .position(|row| row.contains(&0xffec))
+            .map(|index| setup.min_keycode + index as u8)
+            .unwrap();
+        client
+            .conn
+            .change_window_attributes(
+                client.root,
+                &xproto::ChangeWindowAttributesAux::new().event_mask(EventMask::KEY_PRESS),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        client
+            .conn
+            .set_input_focus(xproto::InputFocus::PARENT, client.root, CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        let _shortcut = ReturnShortcut::new(desktop.clone()).unwrap();
+
+        let fake_key = |key, press| {
+            let event = if press {
+                xproto::KEY_PRESS_EVENT
+            } else {
+                xproto::KEY_RELEASE_EVENT
+            };
+            client
+                .conn
+                .xtest_fake_input(event, key, CURRENT_TIME, client.root, 0, 0, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        fake_key(desktop.escape, true);
+        wait_for_key(&client, desktop.escape);
+        fake_key(desktop.escape, false);
+
+        for (super_key, is_left) in [(right_super, false), (desktop.left_super, true)] {
+            fake_key(super_key, true);
+            fake_key(desktop.escape, true);
+            let event = wait_for_key(&desktop, desktop.escape);
+            assert_eq!(desktop.return_shortcut(&event).unwrap(), is_left);
+            if !is_left {
+                wait_for_key(&client, desktop.escape);
+            }
+            fake_key(desktop.escape, false);
+            fake_key(super_key, false);
+        }
+    }
+
     #[test]
     fn vertical_position_crosses_displays_with_different_sizes() {
         let local = Geometry::new(1920, 1080);
@@ -355,7 +508,20 @@ mod tests {
     #[ignore = "requires an X11 display"]
     fn receives_xinput_motion_and_releases_grabs_and_buttons() {
         let desktop = Rc::new(Desktop::open().unwrap());
-        let observer = Desktop::open().unwrap();
+        let observer = Rc::new(Desktop::open().unwrap());
+        observer
+            .conn
+            .grab_key(
+                false,
+                observer.root,
+                ModMask::CONTROL | ModMask::M1,
+                observer.escape,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+            )
+            .unwrap()
+            .check()
+            .unwrap();
         desktop.watch_motion(true).unwrap();
         desktop.place(100, 100).unwrap();
         let capture = desktop.capture().unwrap();
@@ -399,7 +565,7 @@ mod tests {
         );
         drop(capture);
         assert_eq!(desktop.pointer().unwrap(), (100, 100, false));
-        drop(Rc::new(observer).capture().unwrap());
+        drop(observer.capture().unwrap());
 
         let mut pointer = RemotePointer::enter(desktop.clone(), Side::Left, 32768).unwrap();
         assert_eq!(desktop.pointer().unwrap().0, 0);

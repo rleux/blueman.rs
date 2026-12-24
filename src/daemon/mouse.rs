@@ -294,29 +294,29 @@ impl App {
             return Vec::new();
         }
         let placement = self.mouse.placement.borrow();
+        let selected = placement
+            .as_ref()
+            .filter(|(peer, _)| peer == path)
+            .map(|(_, side)| *side);
         [
-            (Side::Left, "Share mouse (left)"),
-            (Side::Right, "Share mouse (right)"),
+            (None, "Disable share"),
+            (Some(Side::Left), "Share mouse (left)"),
+            (Some(Side::Right), "Share mouse (right)"),
         ]
         .into_iter()
         .map(|(side, label)| {
             let mut row = Row::new(0, label, "", Action::ShareMouse(path.into(), side));
             row.toggle_type = Some("radio");
-            row.toggle_state = Some(
-                placement
-                    .as_ref()
-                    .is_some_and(|(peer, active)| peer == path && *active == side),
-            );
-            row.tooltip = Some(
-                "Place this peer on this side and choose the opposite side on the peer. Select again to turn off sharing."
-                    .into(),
-            );
+            row.toggle_state = Some(selected == side);
+            row.tooltip = side.map(|_| {
+                "Place this peer on this side and choose the opposite side on the peer.".into()
+            });
             row
         })
         .collect()
     }
 
-    pub(super) fn set_mouse_side(&self, path: &str, side: Side) -> Result<()> {
+    pub(super) fn set_mouse_side(&self, path: &str, side: Option<Side>) -> Result<()> {
         let desktop = self
             .mouse
             .desktop
@@ -324,19 +324,23 @@ impl App {
             .clone()
             .ok_or("Mouse sharing requires X11")?;
         let mut placement = self.mouse.placement.borrow_mut();
-        let disable = placement
+        let selected = placement
             .as_ref()
-            .is_some_and(|(peer, active)| peer == path && *active == side);
-        if !disable
+            .filter(|(peer, _)| peer == path)
+            .map(|(_, active)| *active);
+        if selected == side {
+            return Ok(());
+        }
+        if side.is_some()
             && !self
                 .properties(path, DEVICE)
                 .is_some_and(|p| self.mouse_peer_available(path, &p))
         {
             return Err("The trusted peer does not advertise Bluetooth mouse sharing".into());
         }
-        desktop.watch_motion(!disable)?;
+        desktop.watch_motion(side.is_some())?;
         self.cancel_mouse_session();
-        *placement = (!disable).then(|| (path.into(), side));
+        *placement = side.map(|side| (path.into(), side));
         drop(placement);
         self.mouse.edge_push.set(0.0);
         self.refresh_view(None);
@@ -351,7 +355,7 @@ impl App {
         while let Some(event) = desktop.next_event()? {
             let session = self.mouse.session.borrow().clone();
             match event {
-                Event::KeyPress(event) if desktop.is_escape(event.detail) => {
+                Event::KeyPress(event) if desktop.return_shortcut(&event)? => {
                     self.cancel_mouse_session();
                 }
                 Event::XinputRawMotion(event) => {
@@ -457,10 +461,13 @@ impl App {
     }
 
     async fn send_mouse(&self, session: &Session, y: u16) -> Result<()> {
-        let socket = self.connect_mouse(session, y).await.inspect_err(|_| {
+        let socket = self.connect_mouse(session, y).await.inspect_err(|error| {
+            let detail = format!(
+                "{error}\n\nCheck that the other applet is running and both devices select opposite sides for each other."
+            );
             self.notify(
                 "Could not share the mouse",
-                "Check that the other applet is running and both devices select opposite sides for each other.",
+                &glib::markup_escape_text(&detail),
                 "dialog-error",
             );
         })?;
@@ -470,7 +477,13 @@ impl App {
             .borrow()
             .clone()
             .ok_or("X11 disconnected")?;
-        let capture = desktop.capture()?;
+        let capture = desktop.capture().inspect_err(|error| {
+            self.notify(
+                "Could not capture the X11 pointer",
+                &glib::markup_escape_text(&error.to_string()),
+                "dialog-error",
+            );
+        })?;
         let (send, mut receive) = mpsc::channel(128);
         self.mouse.fraction.set((0.0, 0.0));
         *session.events.borrow_mut() = Some(send);
