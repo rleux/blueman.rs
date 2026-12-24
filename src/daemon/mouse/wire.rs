@@ -6,6 +6,8 @@ pub(super) const PSM: u16 = 0xd0bb;
 pub(super) const HEARTBEAT: Duration = Duration::from_secs(1);
 const READ_TIMEOUT: Duration = Duration::from_secs(4);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+const INPUT_DEADLINE: Duration = Duration::from_millis(250);
+const VERSION: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Packet {
@@ -15,6 +17,7 @@ pub(super) enum Packet {
     Button(u8, bool),
     Return(u16),
     Heartbeat,
+    Ack,
 }
 
 impl Packet {
@@ -26,16 +29,23 @@ impl Packet {
             Self::Button(button, down) => (4, u16::from(button), u16::from(down)),
             Self::Return(y) => (5, y, 0),
             Self::Heartbeat => (6, 0, 0),
+            Self::Ack => (7, 0, 0),
         };
         let [a_hi, a_lo] = a.to_be_bytes();
         let [b_hi, b_lo] = b.to_be_bytes();
-        [b'B', b'M', 1, kind, a_hi, a_lo, b_hi, b_lo]
+        [b'B', b'M', VERSION, kind, a_hi, a_lo, b_hi, b_lo]
     }
 
     fn decode(bytes: [u8; 8]) -> io::Result<Self> {
-        let [b'B', b'M', 1, kind, a_hi, a_lo, b_hi, b_lo] = bytes else {
+        let [b'B', b'M', version, kind, a_hi, a_lo, b_hi, b_lo] = bytes else {
             return Err(invalid());
         };
+        if version != VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Incompatible Bluetooth mouse protocol version",
+            ));
+        }
         let a = u16::from_be_bytes([a_hi, a_lo]);
         let b = u16::from_be_bytes([b_hi, b_lo]);
         match (kind, a, b) {
@@ -46,6 +56,7 @@ impl Packet {
             (4, button @ 1..=9, down @ 0..=1) => Ok(Self::Button(button as u8, down == 1)),
             (5, y, 0) => Ok(Self::Return(y)),
             (6, 0, 0) => Ok(Self::Heartbeat),
+            (7, 0, 0) => Ok(Self::Ack),
             _ => Err(invalid()),
         }
     }
@@ -69,6 +80,14 @@ pub(super) async fn receive(socket: &OwnedFd) -> io::Result<Packet> {
     Packet::decode(bytes)
 }
 
+pub(super) async fn exchange(socket: &OwnedFd, packet: Packet) -> io::Result<Packet> {
+    bluetooth_packet::timeout(INPUT_DEADLINE, async {
+        send(socket, packet).await?;
+        receive(socket).await
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,12 +101,13 @@ mod tests {
             Packet::Return(500),
             Packet::Ready,
             Packet::Heartbeat,
+            Packet::Ack,
         ] {
             assert_eq!(Packet::decode(packet.encode()).unwrap(), packet);
         }
         assert!(Packet::decode(Packet::Button(10, true).encode()).is_err());
         let mut bad = Packet::Ready.encode();
-        bad[2] = 2;
+        bad[2] = 1;
         assert!(Packet::decode(bad).is_err());
     }
 }

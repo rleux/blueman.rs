@@ -1,3 +1,4 @@
+mod pending;
 mod wire;
 mod x11;
 
@@ -67,7 +68,12 @@ struct Session {
     path: String,
     side: Side,
     cancel: RefCell<Option<oneshot::Sender<()>>>,
-    events: RefCell<Option<mpsc::Sender<Packet>>>,
+    events: RefCell<Option<LocalInput>>,
+}
+
+struct LocalInput {
+    pending: pending::Pending,
+    wake: mpsc::Sender<()>,
 }
 
 impl Session {
@@ -78,14 +84,14 @@ impl Session {
     }
 
     fn send_event(&self, packet: Packet) {
-        if self
-            .events
-            .borrow_mut()
-            .as_mut()
-            .is_some_and(|tx| tx.try_send(packet).is_err())
-        {
+        let mut events = self.events.borrow_mut();
+        let Some(input) = events.as_mut() else { return };
+        if !input.pending.push(packet, Instant::now()) {
             self.cancel();
+            return;
         }
+        // A pending wakeup already covers subsequent coalesced events.
+        let _ = input.wake.try_send(());
     }
 }
 
@@ -484,32 +490,13 @@ impl App {
                 "dialog-error",
             );
         })?;
-        let (send, mut receive) = mpsc::channel(128);
+        let (wake, mut receive) = mpsc::channel(1);
         self.mouse.fraction.set((0.0, 0.0));
-        *session.events.borrow_mut() = Some(send);
-        let position = futures_lite::future::race(
-            async {
-                loop {
-                    let packet = futures_lite::future::race(receive.next(), async {
-                        glib::timeout_future(wire::HEARTBEAT).await;
-                        Some(Packet::Heartbeat)
-                    })
-                    .await
-                    .ok_or("Local X11 input stopped")?;
-                    wire::send(&socket, packet).await?;
-                }
-            },
-            async {
-                loop {
-                    match wire::receive(&socket).await? {
-                        Packet::Return(y) => return Ok(y),
-                        Packet::Heartbeat => (),
-                        _ => return Err("Unexpected packet from the mouse receiver".into()),
-                    }
-                }
-            },
-        )
-        .await;
+        *session.events.borrow_mut() = Some(LocalInput {
+            wake,
+            pending: pending::Pending::default(),
+        });
+        let position = Self::forward_mouse(session, &socket, &mut receive).await;
         drop(capture);
         if let Ok(position) = position {
             let geometry = desktop.geometry();
@@ -520,6 +507,40 @@ impl App {
             desktop.place(x, geometry.position_y(position))?;
         }
         position.map(|_| ())
+    }
+
+    async fn forward_mouse(
+        session: &Session,
+        socket: &OwnedFd,
+        receive: &mut mpsc::Receiver<()>,
+    ) -> Result<u16> {
+        loop {
+            let next = session
+                .events
+                .borrow_mut()
+                .as_mut()
+                .and_then(|input| input.pending.pop(Instant::now()));
+            let packet = if let Some(packet) = next {
+                packet
+            } else {
+                if futures_lite::future::race(async { receive.next().await.is_some() }, async {
+                    glib::timeout_future(wire::HEARTBEAT).await;
+                    false
+                })
+                .await
+                {
+                    continue;
+                }
+                Packet::Heartbeat
+            };
+            // Hold at most one event in the Bluetooth stack. Wait for the
+            // receiver to apply it before taking the latest local movement.
+            match wire::exchange(socket, packet).await? {
+                Packet::Ack => (),
+                Packet::Return(y) => return Ok(y),
+                _ => return Err("Unexpected packet from the mouse receiver".into()),
+            }
+        }
     }
 
     async fn connect_mouse(&self, session: &Session, y: u16) -> Result<OwnedFd> {
@@ -580,30 +601,96 @@ impl App {
             .ok_or("X11 disconnected")?;
         let mut pointer = x11::RemotePointer::enter(desktop, session.side, y)?;
         wire::send(socket, Packet::Ready).await?;
-        let y = futures_lite::future::race(
-            async {
-                loop {
-                    match wire::receive(socket).await? {
-                        Packet::Motion(x, y) => {
-                            if let Some(position) = pointer.motion(x, y)? {
-                                return Ok::<u16, Box<dyn std::error::Error>>(position);
-                            }
-                        }
-                        Packet::Button(button, down) => pointer.button(button, down)?,
-                        Packet::Heartbeat => (),
-                        _ => return Err("Unexpected packet from the mouse sender".into()),
+        loop {
+            match wire::receive(socket).await? {
+                Packet::Motion(x, y) => {
+                    if let Some(position) = pointer.motion(x, y)? {
+                        wire::send(socket, Packet::Return(position)).await?;
+                        return Ok(());
                     }
                 }
+                Packet::Button(button, down) => pointer.button(button, down)?,
+                Packet::Heartbeat => (),
+                _ => return Err("Unexpected packet from the mouse sender".into()),
+            }
+            wire::send(socket, Packet::Ack).await?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io, os::fd::FromRawFd};
+
+    #[test]
+    fn slow_receiver_gets_one_event_at_a_time_and_coalesced_motion() {
+        let mut fds = [-1; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    0,
+                    fds.as_mut_ptr(),
+                )
             },
-            async {
-                loop {
-                    glib::timeout_future(wire::HEARTBEAT).await;
-                    wire::send(socket, Packet::Heartbeat).await?;
-                }
-            },
-        )
-        .await?;
-        wire::send(socket, Packet::Return(y)).await?;
-        Ok(())
+            0
+        );
+        let (sender, receiver) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let (wake, mut read_wake) = mpsc::channel(1);
+        let session = Session {
+            path: "/test".into(),
+            side: Side::Left,
+            cancel: RefCell::new(None),
+            events: RefCell::new(Some(LocalInput {
+                wake,
+                pending: pending::Pending::default(),
+            })),
+        };
+        session.send_event(Packet::Motion(1, 0));
+        glib::MainContext::new().block_on(async {
+            let (result, ()) = futures_lite::future::zip(
+                App::forward_mouse(&session, &sender, &mut read_wake),
+                async {
+                    assert_eq!(
+                        wire::receive(&receiver).await.unwrap(),
+                        Packet::Motion(1, 0)
+                    );
+                    for _ in 0..50 {
+                        session.send_event(Packet::Motion(2, 1));
+                    }
+                    session.send_event(Packet::Button(1, true));
+                    glib::timeout_future(Duration::from_millis(15)).await;
+                    let mut byte = [0_u8];
+                    assert_eq!(
+                        unsafe {
+                            libc::recv(
+                                receiver.as_raw_fd(),
+                                byte.as_mut_ptr().cast(),
+                                1,
+                                libc::MSG_PEEK,
+                            )
+                        },
+                        -1
+                    );
+                    assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
+                    wire::send(&receiver, Packet::Ack).await.unwrap();
+                    assert_eq!(
+                        wire::receive(&receiver).await.unwrap(),
+                        Packet::Motion(100, 50)
+                    );
+                    wire::send(&receiver, Packet::Ack).await.unwrap();
+                    assert_eq!(
+                        wire::receive(&receiver).await.unwrap(),
+                        Packet::Button(1, true)
+                    );
+                    wire::send(&receiver, Packet::Return(25)).await.unwrap();
+                },
+            )
+            .await;
+            assert_eq!(result.unwrap(), 25);
+        });
     }
 }
