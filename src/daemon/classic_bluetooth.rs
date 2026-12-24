@@ -242,6 +242,31 @@ impl App {
         )
     }
 
+    pub(super) fn authenticated_classic_peer(&self, path: &str) -> Option<Peer> {
+        let device = self.properties(path, DEVICE)?;
+        if !trusted_bond(&device) {
+            return None;
+        }
+        let remote = address(&get::<String>(&device, "Address"))?;
+        let adapter_path = device.get("Adapter")?.get::<glib::variant::ObjectPath>()?;
+        let adapter = self.properties(adapter_path.as_str(), ADAPTER)?;
+        if !get::<bool>(&adapter, "Powered") {
+            return None;
+        }
+        let local = address(&get::<String>(&adapter, "Address"))?;
+        // Use the existing Classic ACL when BlueZ lacks optional or current
+        // bearer details. The connected socket must still pass BT_SECURITY.
+        let reported =
+            self.trusted_classic(path, &device) && get::<u8>(&device, "SecurityLevel") >= 3;
+        if !reported
+            && !super::bluetooth_link::classic_authenticated(adapter_path.as_str(), &remote)
+                .unwrap_or(false)
+        {
+            return None;
+        }
+        Some(Peer { local, remote })
+    }
+
     pub(super) fn secure_classic_peer(&self, path: &str) -> Option<Peer> {
         let device = self.properties(path, DEVICE)?;
         if !self.trusted_classic(path, &device) {

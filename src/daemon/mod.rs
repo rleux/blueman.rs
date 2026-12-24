@@ -3,6 +3,8 @@ mod airdrop;
 mod autoconnect_advert;
 mod ble_pairing;
 mod bluetooth_link;
+mod bluetooth_packet;
+mod bluetooth_service;
 mod bluez_cache;
 mod classic_bluetooth;
 mod clipboard;
@@ -13,6 +15,7 @@ mod edifier_protocol;
 mod extensions;
 mod logitech;
 pub(crate) mod model;
+mod mouse;
 mod network;
 mod plugins;
 mod proximity_lock;
@@ -140,6 +143,7 @@ pub struct App {
     sharing: network::sharing::Sharing,
     airdrop: airdrop::AirDrop,
     clipboard: clipboard::Sharing,
+    mouse: mouse::Sharing,
     inhibition: Cell<u32>,
     plugin_window: RefCell<Option<gtk::Window>>,
     tray: RefCell<Option<crate::tray::Tray>>,
@@ -261,6 +265,7 @@ impl App {
     fn refresh(self: &Rc<Self>) {
         self.update_airdrop();
         self.update_clipboard();
+        self.update_mouse_sharing();
         self.refresh_view(None);
     }
 
@@ -812,6 +817,7 @@ pub fn run() -> Result<()> {
         sharing: network::sharing::Sharing::default(),
         airdrop: airdrop::AirDrop::default(),
         clipboard: clipboard::Sharing::default(),
+        mouse: mouse::Sharing::default(),
         inhibition: Cell::new(0),
         plugin_window: RefCell::new(None),
         tray: RefCell::new(None),
@@ -859,6 +865,7 @@ pub fn run() -> Result<()> {
     app.watch_network();
     app.watch_airdrop_service();
     app.watch_clipboard();
+    app.watch_mouse_sharing();
     app.refresh();
     glib::source::unix_signal_add_local(1, || {
         with_app(|app| app.schedule_profile_reload());

@@ -1,8 +1,10 @@
-mod discovery;
 mod wire;
 
-use super::{classic_bluetooth, *};
-use classic_bluetooth::{trusted_bond, Peer};
+use super::{
+    bluetooth_service::{self, Discovery, Service},
+    classic_bluetooth, *,
+};
+use classic_bluetooth::trusted_bond;
 use gtk::gdk;
 use std::{io, os::fd::AsRawFd, os::fd::OwnedFd, time::Duration};
 use wire::{Kind, Offer};
@@ -12,6 +14,13 @@ const RECEIVED: &str = "application/x-blueman-rs-received-clipboard";
 const ALLOW_SESSION: gtk::ResponseType = gtk::ResponseType::Other(1);
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(45);
 
+const SERVICE: Service = Service {
+    uuid: "e53ec5af-85f2-4c73-b037-a6c82d34fda7",
+    path: "/org/blueman/Applet/Clipboard",
+    name: "blueman.rs Clipboard",
+    psm: wire::PSM,
+};
+
 #[derive(Default)]
 pub(super) struct Sharing {
     clipboard: RefCell<Option<gtk::Clipboard>>,
@@ -20,7 +29,7 @@ pub(super) struct Sharing {
     owner: RefCell<String>,
     listeners: RefCell<BTreeMap<String, Listener>>,
     profile: RefCell<Option<gio::RegistrationId>>,
-    discoveries: RefCell<BTreeMap<String, discovery::Discovery>>,
+    pub(super) discoveries: RefCell<BTreeMap<String, Discovery>>,
     auto: RefCell<BTreeSet<String>>,
     auto_tasks: RefCell<BTreeMap<String, glib::JoinHandle<()>>>,
     receive_allowed: RefCell<BTreeSet<String>>,
@@ -277,7 +286,7 @@ impl App {
         if self.clipboard.profile.borrow().is_none()
             && listeners.values().any(|listener| listener.source.is_some())
         {
-            match discovery::register(self, owner) {
+            match SERVICE.register(self, owner) {
                 Ok(profile) => *self.clipboard.profile.borrow_mut() = Some(profile),
                 Err(error) => {
                     crate::logging::write(4, format!("Clipboard SDP advertisement: {error}"));
@@ -285,7 +294,11 @@ impl App {
             }
         }
         drop(listeners);
-        self.update_clipboard_discovery();
+        self.update_service_discovery(SERVICE, |app| &app.clipboard.discoveries);
+    }
+
+    pub(super) fn clipboard_supported(&self, path: &str, device: &Properties) -> bool {
+        bluetooth_service::supported(&self.clipboard.discoveries, SERVICE, path, device)
     }
 
     pub(super) fn clipboard_rows(&self, path: &str, props: &Properties) -> Vec<Row> {
@@ -417,31 +430,6 @@ impl App {
             .transpose()
     }
 
-    fn clipboard_peer(&self, path: &str) -> Option<Peer> {
-        let device = self.properties(path, DEVICE)?;
-        if !trusted_bond(&device) {
-            return None;
-        }
-        let remote = address(&get::<String>(&device, "Address"))?;
-        let adapter_path = device.get("Adapter")?.get::<glib::variant::ObjectPath>()?;
-        let adapter = self.properties(adapter_path.as_str(), ADAPTER)?;
-        if !get::<bool>(&adapter, "Powered") {
-            return None;
-        }
-        let local = address(&get::<String>(&adapter, "Address"))?;
-        // Use the existing Classic ACL when BlueZ lacks optional or current
-        // bearer details. The connected socket must still pass BT_SECURITY.
-        let reported =
-            self.trusted_classic(path, &device) && get::<u8>(&device, "SecurityLevel") >= 3;
-        if !reported
-            && !bluetooth_link::classic_authenticated(adapter_path.as_str(), &remote)
-                .unwrap_or(false)
-        {
-            return None;
-        }
-        Some(Peer { local, remote })
-    }
-
     pub(super) async fn share_clipboard(&self, path: &str, automatic: Option<u64>) -> Result<()> {
         if !self
             .properties(path, DEVICE)
@@ -460,7 +448,7 @@ impl App {
         }
         let _sending = Sending(&self.clipboard.sending, path);
         let owner = self.bluez_owner.borrow().clone();
-        let peer = self.clipboard_peer(path).ok_or(
+        let peer = self.authenticated_classic_peer(path).ok_or(
             "Clipboard sharing requires a trusted, authenticated Bluetooth Classic connection",
         )?;
         let generation = self.clipboard.generation.get();
@@ -510,7 +498,7 @@ impl App {
                 return Ok(());
             }
         }
-        if self.clipboard_peer(path).is_none() {
+        if self.authenticated_classic_peer(path).is_none() {
             return Err("The authenticated Bluetooth Classic connection ended".into());
         }
         let socket = wire::connect(&peer).await.map_err(|error| {

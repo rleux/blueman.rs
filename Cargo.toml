@@ -35,6 +35,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "smallvec"] }
 futures-util = { version = "0.3", default-features = false }
+x11rb = { version = "0.13.2", features = ["xinput", "xtest", "xfixes"] }
 
 [dev-dependencies]
 blueman-rs-profilec = { path = "crates/profilec" }

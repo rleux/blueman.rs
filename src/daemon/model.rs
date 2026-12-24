@@ -163,6 +163,7 @@ pub enum Action {
     SendAirDrop(String),
     ShareClipboard(String),
     AutoShareClipboard(String, bool),
+    ShareMouse(String, super::mouse::Side),
     Disconnect(String),
     AutoConnect(String, bool),
     ProximityLock(String, bool),

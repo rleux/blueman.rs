@@ -84,6 +84,21 @@ sends new copies to the selected device while connected. It starts unchecked
 on each applet launch and still asks the sender to confirm large transfers.
 Content received from another applet is excluded from automatic sharing.
 
+## Bluetooth mouse sharing
+
+On two Linux hosts running the X11 version of the desktop session, connect and
+trust both hosts over Bluetooth Classic. The applet publishes a separate SDP
+service for mouse sharing. Only connected, trusted peers that advertise it
+show **Share mouse (left)** and **Share mouse (right)**.
+
+Select the side where the other screen sits. On the other host, choose the
+opposite side for the first host. Push briefly past the selected edge to move
+the pointer onto the other screen. Motion, buttons, and scrolling go to that
+screen until you cross back, press **Escape**, or the connection closes.
+Crossing preserves the vertical position as a fraction of the display height.
+Selecting an active option again disables sharing. The setting lasts for the
+current applet session.
+
 ## AirDrop mode
 
 Pair and connect the two devices in Bluetooth settings. In the paired device's submenu,

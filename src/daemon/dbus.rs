@@ -330,6 +330,7 @@ impl App {
             let air_send = airdrop_enabled && self.airdrop_peer_supported(path, props);
             let obex_send = self.enabled("StandardItems") && supports_object_push(props);
             let clipboard = self.clipboard_rows(path, props);
+            let mouse = self.mouse_rows(path, props);
             let auto_connect = self.enabled("AutoConnect")
                 && !is_iphone(props)
                 && get::<bool>(props, "Paired")
@@ -343,6 +344,7 @@ impl App {
                 && !air_send
                 && !obex_send
                 && clipboard.is_empty()
+                && mouse.is_empty()
                 && !auto_connect
                 && !lock_session
                 && extras.is_empty()
@@ -371,7 +373,12 @@ impl App {
                 device.children.extend(extra.children);
             }
             if !device.children.is_empty()
-                && (air_send || obex_send || !clipboard.is_empty() || auto_connect || disconnect)
+                && (air_send
+                    || obex_send
+                    || !clipboard.is_empty()
+                    || !mouse.is_empty()
+                    || auto_connect
+                    || disconnect)
             {
                 device.children.push(Row::separator(0));
             }
@@ -393,6 +400,7 @@ impl App {
                 device.children.push(send);
             }
             device.children.extend(clipboard);
+            device.children.extend(mouse);
             if auto_connect {
                 let enabled = self.connections.autoconnect_enabled(self, props);
                 let mut auto = Row::new(
@@ -558,6 +566,7 @@ impl App {
                 });
             }
             Action::AutoShareClipboard(path, enabled) => self.set_auto_clipboard(&path, enabled)?,
+            Action::ShareMouse(path, side) => self.set_mouse_side(&path, side)?,
             Action::SendFiles(path) => {
                 let props = self
                     .properties(&path, DEVICE)

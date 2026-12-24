@@ -26,6 +26,7 @@ MPRIS_MULTI = "--mpris-multi" in sys.argv
 AMS = "--ams" in sys.argv or MPRIS_MULTI or BLE_PAIRING
 SEND_FILES_MENU = "--send-files-menu" in sys.argv
 CLIPBOARD_UUID = "e53ec5af-85f2-4c73-b037-a6c82d34fda7"
+MOUSE_UUID = "f65d08a0-c5bf-4384-8a01-b9cd35bbc6b2"
 LIFECYCLE = "--lifecycle" in sys.argv
 NAP = "--nap" in sys.argv
 AUTO_RECEIVE = "--airdrop-auto" in sys.argv or "--airdrop-auto-unavailable" in sys.argv
@@ -337,13 +338,19 @@ def method(connection, sender, path, interface, member, parameters, invocation):
     calls.append((member, args))
     if interface == "org.bluez.ProfileManager1" and member == "RegisterProfile":
         profile_path, uuid, options = args
-        assert profile_path == "/org/blueman/Applet/Clipboard"
-        assert uuid == CLIPBOARD_UUID
+        expected = {
+            CLIPBOARD_UUID: ("/org/blueman/Applet/Clipboard", "0xd0b9"),
+            MOUSE_UUID: ("/org/blueman/Applet/MouseShare", "0xd0bb"),
+        }
+        assert profile_path == expected[uuid][0]
         assert options["Role"] == "server" and "PSM" not in options
         record = ET.fromstring(options["ServiceRecord"])
         assert record.find("./attribute[@id='0x0001']/sequence/uuid").get("value") == uuid
         psm = record.find("./attribute[@id='0x0004']/sequence/sequence/uint16")
-        assert psm.get("value") == "0xd0b9"
+        assert psm.get("value") == expected[uuid][1]
+        invocation.return_value(v("()", ()))
+        return
+    if interface == "org.bluez.ProfileManager1" and member == "UnregisterProfile":
         invocation.return_value(v("()", ()))
         return
     if PROXIMITY_LOCK and path in (LOGIN_PATH, LOGIN_SESSION):
@@ -914,7 +921,8 @@ if LIFECYCLE:
     register("/StatusNotifierWatcher", watcher, m("RegisterStatusNotifierItem", ["s"]))
 register("/", "org.freedesktop.DBus.ObjectManager", m("GetManagedObjects", outputs=["a{oa{sa{sv}}}"]))
 register("/org/bluez", "org.bluez.AgentManager1", m("RegisterAgent", ["o", "s"]) + m("RequestDefaultAgent", ["o"]) + m("UnregisterAgent", ["o"]))
-register("/org/bluez", "org.bluez.ProfileManager1", m("RegisterProfile", ["o", "s", "a{sv}"]))
+register("/org/bluez", "org.bluez.ProfileManager1",
+         m("RegisterProfile", ["o", "s", "a{sv}"]) + m("UnregisterProfile", ["o"]))
 register("/org/bluez/obex", "org.bluez.obex.AgentManager1", m("RegisterAgent", ["o"]) + m("UnregisterAgent", ["o"]))
 register("/org/freedesktop/Notifications", "org.freedesktop.Notifications", m("Notify", ["s", "u", "s", "s", "s", "as", "a{sv}", "i"], ["u"]) + m("CloseNotification", ["u"]))
 register("/org/blueman/mechanism", "org.blueman.Mechanism", m("SetRfkillState", ["b"])
@@ -1858,6 +1866,10 @@ def worker():
                 row = device("File phone")
                 return {child.get("text"): child for child in row["submenu"]
                         if "clipboard" in child.get("text", "")} if row else {}
+            def mouse_rows():
+                row = device("File phone")
+                return {child["text"]: child for child in row["submenu"]
+                        if child.get("text", "").startswith("Share mouse")} if row else {}
             def captured(expected):
                 if not sender_args.exists():
                     return False
@@ -1899,6 +1911,22 @@ def worker():
             assert not clipboard_rows()[auto]["toggle_state"], "trust revocation kept automatic sharing enabled"
             prop_set(None, None, SECOND_PHONE, "org.bluez.Device1", "UUIDs", v("as", [opp_uuid]))
             wait(lambda: not clipboard_rows(), "peer without the clipboard service kept clipboard actions")
+            assert not mouse_rows(), "peer without the mouse sharing UUID showed mouse actions"
+            prop_set(None, None, SECOND_PHONE, "org.bluez.Device1", "UUIDs", v("as", [opp_uuid, MOUSE_UUID]))
+            wait(lambda: len(mouse_rows()) == 2, "advertising a mouse service did not show both sides")
+            assert not clipboard_rows(), "mouse advertisement also enabled clipboard sharing"
+            left, right = "Share mouse (left)", "Share mouse (right)"
+            assert all(row["toggle_type"] == "radio" and not row["toggle_state"]
+                       for row in mouse_rows().values())
+            activate("File phone", left)
+            wait(lambda: mouse_rows()[left]["toggle_state"], "left side did not activate")
+            activate("File phone", right)
+            wait(lambda: mouse_rows()[right]["toggle_state"] and not mouse_rows()[left]["toggle_state"],
+                 "mouse directions were not mutually exclusive")
+            activate("File phone", right)
+            wait(lambda: not mouse_rows()[right]["toggle_state"], "selecting the active side did not disable sharing")
+            prop_set(None, None, SECOND_PHONE, "org.bluez.Device1", "Trusted", v("b", False))
+            wait(lambda: not mouse_rows(), "untrusted peer kept the mouse sharing actions")
             prop_set(None, None, SECOND_ADAPTER, "org.bluez.Adapter1", "Powered", v("b", False))
             wait(lambda: sends("File phone") and not sends("File phone")[0]["sensitive"], "send-files stayed enabled on an unpowered target adapter")
             assert sends("Test mouse")[0]["sensitive"], "an unrelated powered-off adapter disabled file sending"
@@ -1919,7 +1947,7 @@ def worker():
             _, stderr = process.communicate()
             assert not stderr, stderr
             process = None
-            print("PASS: per-device Object Push routing and power gating, clipboard rows and trust/auto-share gating")
+            print("PASS: per-device Object Push routing, clipboard and mouse UUID gating, and mouse side selection")
             return
         if CONNECTIONS:
             results = []
